@@ -32,9 +32,9 @@ function renderFilterBar(){
   const bar=document.getElementById('filter-bar');
   const mobBar=document.getElementById('mob-filter-bar');
   let html='';
-  if(activeFilters.country) html+=`<div class="filter-chip" onclick="clearFilter('country')"><span>🌍 ${escTag(countryDisplayName(activeFilters.country))}</span><span class="filter-chip-x">✕</span></div>`;
-  if(activeFilters.scenario) html+=`<div class="filter-chip" onclick="clearFilter('scenario')"><span>⚡ ${escTag(activeFilters.scenario)}</span><span class="filter-chip-x">✕</span></div>`;
-  if(activeFilters.search) html+=`<div class="filter-chip" onclick="document.getElementById('feed-search').value='';document.getElementById('mob-feed-search')&&(document.getElementById('mob-feed-search').value='');onFeedSearch();"><span>🔍 ${escTag(activeFilters.search)}</span><span class="filter-chip-x">✕</span></div>`;
+  if(activeFilters.country) html+=`<div class="filter-chip" data-onclick="clearFilter('country')"><span>🌍 ${escTag(countryDisplayName(activeFilters.country))}</span><span class="filter-chip-x">✕</span></div>`;
+  if(activeFilters.scenario) html+=`<div class="filter-chip" data-onclick="clearFilter('scenario')"><span>⚡ ${escTag(activeFilters.scenario)}</span><span class="filter-chip-x">✕</span></div>`;
+  if(activeFilters.search) html+=`<div class="filter-chip" data-onclick="clearSearchFilter()"><span>🔍 ${escTag(activeFilters.search)}</span><span class="filter-chip-x">✕</span></div>`;
   if(bar)bar.innerHTML=html;
   if(mobBar){mobBar.innerHTML=html;mobBar.style.display=html?'flex':'none';}
 }
@@ -98,15 +98,15 @@ function renderFeed(){
   function buildPagination(totalPages){
     if(totalPages<=1) return '';
     let btns='';
-    btns+=`<button class="page-btn" onclick="setFeedPage(${feedPage-1})" ${feedPage===0?'disabled':''}>◀</button>`;
+    btns+=`<button class="page-btn" data-onclick="setFeedPage(${feedPage-1})" ${feedPage===0?'disabled':''}>◀</button>`;
     const ws=5;
     let sP=Math.max(0,feedPage-Math.floor(ws/2));
     let eP=Math.min(totalPages-1,sP+ws-1);
     if(eP-sP<ws-1) sP=Math.max(0,eP-ws+1);
     if(sP>0) btns+=`<span style="color:rgba(160,255,216,0.3);font-size:9px;">…</span>`;
-    for(let i=sP;i<=eP;i++) btns+=`<button class="page-btn${i===feedPage?' active':''}" onclick="setFeedPage(${i})">${i+1}</button>`;
+    for(let i=sP;i<=eP;i++) btns+=`<button class="page-btn${i===feedPage?' active':''}" data-onclick="setFeedPage(${i})">${i+1}</button>`;
     if(eP<totalPages-1) btns+=`<span style="color:rgba(160,255,216,0.3);font-size:9px;">…</span>`;
-    btns+=`<button class="page-btn" onclick="setFeedPage(${feedPage+1})" ${feedPage===totalPages-1?'disabled':''}>▶</button>`;
+    btns+=`<button class="page-btn" data-onclick="setFeedPage(${feedPage+1})" ${feedPage===totalPages-1?'disabled':''}>▶</button>`;
     return btns;
   }
 
@@ -267,7 +267,7 @@ function buildMapPaletteUI(){
   const list=document.getElementById('map-pal-list');
   if(list)list.innerHTML=names.map(n=>{
     const sw=n==='auto'?'conic-gradient(#00e5c8,#ff5ad0,#dc6d22,#00e5c8)':getMapPalette(n).land;
-    return `<div class="theme-btn map-pal-btn" data-pal="${n}" onclick="event.stopPropagation();setMapPalette('${n}')"><div class="theme-swatch" style="background:${sw};"></div><span>${mapPaletteLabel(n)}</span></div>`;
+    return `<div class="theme-btn map-pal-btn" data-pal="${n}" data-onclick="event.stopPropagation();setMapPalette('${n}')"><div class="theme-swatch" style="background:${sw};"></div><span>${mapPaletteLabel(n)}</span></div>`;
   }).join('');
   const sel=document.getElementById('set-map-palette');
   if(sel)sel.innerHTML=names.map(n=>`<option value="${n}">${mapPaletteLabel(n)}</option>`).join('');
@@ -323,7 +323,7 @@ function buildLangDropdown(){
   const codes=Object.keys(LANG_NAMES).filter(c=>LANG[c]);
   const panel=document.getElementById('lang-dd-panel');
   if(panel)panel.innerHTML=codes.map(c=>
-    `<div class="lang-item" onclick="setLanguage('${c}')"><span class="lang-flag">${LANG_NAMES[c][0]}</span><span>${LANG_NAMES[c][1]}</span></div>`
+    `<div class="lang-item" data-onclick="setLanguage('${c}')"><span class="lang-flag">${LANG_NAMES[c][0]}</span><span>${LANG_NAMES[c][1]}</span></div>`
   ).join('');
   const msel=document.getElementById('mob-lang');           // mobile Sprach-Select
   if(msel)msel.innerHTML=codes.map(c=>`<option value="${c}">${LANG_NAMES[c][1]}</option>`).join('');
@@ -331,7 +331,7 @@ function buildLangDropdown(){
 function syncLangDropdown(){
   const cur=LANG_NAMES[currentLang]||['🌐',currentLang];
   const f=document.getElementById('lang-dd-flag');if(f)f.textContent=cur[0];
-  document.querySelectorAll('.lang-item').forEach(el=>el.classList.toggle('active',el.getAttribute('onclick')===`setLanguage('${currentLang}')`));
+  document.querySelectorAll('.lang-item').forEach(el=>el.classList.toggle('active',el.getAttribute('data-onclick')===`setLanguage('${currentLang}')`));
   const msel=document.getElementById('mob-lang');if(msel)msel.value=currentLang;
 }
 function setLanguage(lang){
@@ -505,4 +505,11 @@ function applyLang(){
   updateSidebarStats();
   updateFooterStats();
   syncWlIpToggleUI();
+}
+
+// Suchfilter-Chip leeren (war Inline-Code im onclick)
+function clearSearchFilter(){
+  const a=document.getElementById('feed-search'); if(a) a.value='';
+  const b=document.getElementById('mob-feed-search'); if(b) b.value='';
+  onFeedSearch();
 }

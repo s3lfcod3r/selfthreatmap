@@ -5,6 +5,16 @@ Neueste Version zuerst. Ausführliche Release-Notes je Version: [docs/CHANGELOG-
 
 ---
 
+## 3.2.1 · December 2026 🔒
+- 🇬🇧 **Logout really logs out** — a logged-out session cookie is blocked until it expires; changing the password or 2FA signs out all other sessions.
+- 🇩🇪 **Abmelden meldet wirklich ab** — ein abgemeldetes Sitzungs-Cookie ist bis zum Ablauf gesperrt; ein Passwort- oder 2FA-Wechsel meldet alle anderen Sitzungen ab.
+- 🇬🇧 **Stricter CSP** — all inline scripts and `onclick` handlers moved into JS files, `script-src` no longer allows `'unsafe-inline'`.
+- 🇩🇪 **Strengere CSP** — alle Inline-Skripte und `onclick`-Handler in JS-Dateien verlagert, `script-src` erlaubt kein `'unsafe-inline'` mehr.
+- 🇬🇧 **No more Google Fonts** — Share Tech Mono is bundled; no visitor IP goes to Google.
+- 🇩🇪 **Keine Google Fonts mehr** — Share Tech Mono liegt im Image; keine Besucher-IP geht mehr an Google.
+- 🇬🇧 **Smaller fixes** — unban errors no longer show the internal LAPI address; JSON endpoints require `Content-Type: application/json` (CSRF guard even without login); cleaner metric labels without a DNS lookup per line; GitHub Actions pinned to commit hashes; neutral example IPs in the docs.
+- 🇩🇪 **Kleinere Fixes** — Unban-Fehler zeigen keine interne LAPI-Adresse mehr; JSON-Endpunkte verlangen `Content-Type: application/json` (CSRF-Schutz auch ohne Login); saubere Metrik-Labels ohne DNS-Abfrage pro Zeile; GitHub Actions auf Commit-Hashes gepinnt; neutrale Beispiel-IPs in der Doku.
+
 ## 3.2.0 · December 2026 🔒
 - 🇬🇧 **Setup code** — the first admin account can only be created with a one-time code from the container log (`docker logs selfthreatmap`; optional fixed via `SETUP_CODE`). Nobody can claim a fresh instance before you do; wrong codes count towards the lockout.
 - 🇩🇪 **Einrichtungs-Code** — das erste Admin-Konto lässt sich nur mit einem Einmal-Code aus dem Container-Log anlegen (`docker logs selfthreatmap`; optional fest per `SETUP_CODE`). Niemand kann eine frische Instanz vor dir übernehmen; falsche Codes zählen zur Sperre.

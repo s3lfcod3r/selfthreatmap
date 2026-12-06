@@ -5,7 +5,7 @@
 **Live attack map straight from your local CrowdSec database.**<br>
 *Live-Angriffskarte direkt aus deiner lokalen CrowdSec-Datenbank.*
 
-![Version](https://img.shields.io/badge/version-3.2.0-33A78C)
+![Version](https://img.shields.io/badge/version-3.2.1-33A78C)
 [![License](https://img.shields.io/badge/license-All%20rights%20reserved-8A9CAA)](LICENSE)
 ![Backend](https://img.shields.io/badge/backend-Python%203.12-1F7763)
 ![Web](https://img.shields.io/badge/web-D3.js-43D3AD)
@@ -58,7 +58,7 @@ Part of the **Self** family (SelfMailer, SelfArchiver, SelfDashboard …) — sa
 
 **🎨 Platform**
 - **12 European languages** (DE, EN, FR, ES, IT, PT, NL, PL, SV, DA, CS, EL) with in-app flag dropdown, remembered in the browser · fully responsive
-- **Fully self-contained** — d3 and world-map data bundled locally; works offline, no external CDN calls
+- **Fully self-contained** — d3, world-map data and fonts bundled locally; works offline, no external CDN or Google Fonts calls
 - **Self design** — dark teal/cyan theme from the shared Self brand kit
 
 <a id="en-styles"></a>
@@ -144,7 +144,7 @@ Environment variables (no common prefix).
 | `SERVER_LAT` / `SERVER_LON` | ✅ | `0.0` | Your server coordinates (the map's home point) |
 | `SERVER_NAME` | – | `MeinServer` | Display name of the home marker |
 | `LANGUAGE` | – | `de` | Default UI language: `de` or `en` (12 languages in the app) |
-| `CROWDSEC_LAPI_URL` | – | `http://crowdsec:8080` | CrowdSec Local API, e.g. `http://192.168.1.7:8080` |
+| `CROWDSEC_LAPI_URL` | – | `http://crowdsec:8080` | CrowdSec Local API, e.g. `http://<CROWDSEC-IP>:8080` |
 | `CROWDSEC_LAPI_MACHINE_ID` / `CROWDSEC_LAPI_PASSWORD` | for unban | – | Credentials of a dedicated CrowdSec machine (`cscli machines add`) |
 | `CROWDSEC_DB_PATH` | – | `/crowdsec/data/crowdsec.db` | CrowdSec SQLite database |
 | `CROWDSEC_MMDB_PATH` | – | `/crowdsec/data/GeoLite2-City.mmdb` | GeoIP database (city names) |
@@ -152,7 +152,7 @@ Environment variables (no common prefix).
 | `WHITELIST_ENABLED` | – | `false` | Dynamic self-IP whitelist — needs the postoverflows volume (`/crowdsec/postoverflows`, read-write) |
 | `WHITELIST_FILE` | – | `/crowdsec/postoverflows/s01-whitelist/my-whitelist.yaml` | Whitelist file |
 | `WHITELIST_INTERVAL` | – | `900` | Whitelist check interval (s); each run also lifts a ban on your own IP via the LAPI. A changed whitelist file takes effect at the next CrowdSec restart |
-| `AUTH_ENABLED` | – | `true` | Login (+ optional 2FA) for the whole dashboard |
+| `AUTH_ENABLED` | – | `true` | Login (+ optional 2FA) for the whole dashboard. ⚠️ `false` exposes map, home coordinates, your public IP and unban to everyone who can reach the port — only on a trusted network |
 | `COOKIE_SECURE` | – | `false` | `true` when served over HTTPS only |
 | `TRUSTED_PROXIES` | – | – | IPs/networks of your reverse proxy (comma-separated); only these may pass the visitor IP via `X-Forwarded-For` |
 | `SETUP_CODE` | – | *(random, logged)* | Fixed setup code for the first account instead of a random one |
@@ -173,6 +173,8 @@ Environment variables (no common prefix).
 - **Setup code** — the first account can only be created with the one-time code from the container log, so nobody else can claim a fresh instance
 - Lockout uses the **real client IP** — a spoofed `X-Forwarded-For` is ignored unless it comes from a proxy listed in `TRUSTED_PROXIES`
 - Exporter runs as an **unprivileged user** (`stm`); the dynamic whitelist (write access to CrowdSec config) is **off by default**
+- **Logout and password/2FA changes end sessions** — a logged-out cookie stops working at once; changing the password or 2FA signs out all other devices
+- **Strict Content Security Policy** — no inline scripts allowed (`script-src 'self'`)
 - **No Docker socket**: unban talks to the CrowdSec **Local API** with a dedicated machine account — the container has no access to the Docker host
 - **Deliberate trade-off** (documented): that machine account can delete CrowdSec decisions — treat port **8080 like an admin UI**, keep it on LAN/VPN, put it behind HTTPS (`COOKIE_SECURE=true`) if reachable from outside
 
@@ -252,7 +254,7 @@ Teil der **Self**-Familie (SelfMailer, SelfArchiver, SelfDashboard …) — glei
 
 **🎨 Plattform**
 - **12 europäische Sprachen** (DE, EN, FR, ES, IT, PT, NL, PL, SV, DA, CS, EL) mit Flaggen-Auswahl in der App, im Browser gemerkt · voll responsive
-- **Komplett eigenständig** — d3 und Weltkarten-Daten lokal mitgeliefert; läuft offline, keine externen CDN-Aufrufe
+- **Komplett eigenständig** — d3, Weltkarten-Daten und Schriften lokal mitgeliefert; läuft offline, keine externen CDN- oder Google-Fonts-Aufrufe
 - **Self-Design** — dunkles Teal/Cyan-Theme aus dem gemeinsamen Self-Brand-Kit
 
 <a id="de-stile"></a>
@@ -338,7 +340,7 @@ Umgebungsvariablen (ohne gemeinsames Präfix).
 | `SERVER_LAT` / `SERVER_LON` | ✅ | `0.0` | Koordinaten deines Servers (Heimatpunkt der Karte) |
 | `SERVER_NAME` | – | `MeinServer` | Anzeigename des Heimat-Markers |
 | `LANGUAGE` | – | `de` | Standardsprache: `de` oder `en` (12 Sprachen in der App) |
-| `CROWDSEC_LAPI_URL` | – | `http://crowdsec:8080` | CrowdSec Local API, z. B. `http://192.168.1.7:8080` |
+| `CROWDSEC_LAPI_URL` | – | `http://crowdsec:8080` | CrowdSec Local API, z. B. `http://<CROWDSEC-IP>:8080` |
 | `CROWDSEC_LAPI_MACHINE_ID` / `CROWDSEC_LAPI_PASSWORD` | für Unban | – | Zugang einer eigenen CrowdSec-Maschine (`cscli machines add`) |
 | `CROWDSEC_DB_PATH` | – | `/crowdsec/data/crowdsec.db` | CrowdSec-SQLite-Datenbank |
 | `CROWDSEC_MMDB_PATH` | – | `/crowdsec/data/GeoLite2-City.mmdb` | GeoIP-Datenbank (Stadtnamen) |
@@ -346,7 +348,7 @@ Umgebungsvariablen (ohne gemeinsames Präfix).
 | `WHITELIST_ENABLED` | – | `false` | Dynamische Whitelist der eigenen IP — braucht das postoverflows-Volume (`/crowdsec/postoverflows`, beschreibbar) |
 | `WHITELIST_FILE` | – | `/crowdsec/postoverflows/s01-whitelist/my-whitelist.yaml` | Whitelist-Datei |
 | `WHITELIST_INTERVAL` | – | `900` | Prüfintervall der Whitelist (s); jeder Lauf hebt zusätzlich einen Ban auf die eigene IP per LAPI auf. Eine geänderte Whitelist-Datei greift beim nächsten CrowdSec-Neustart |
-| `AUTH_ENABLED` | – | `true` | Login (+ optionale 2FA) für das ganze Dashboard |
+| `AUTH_ENABLED` | – | `true` | Login (+ optionale 2FA) für das ganze Dashboard. ⚠️ `false` zeigt Karte, Heim-Koordinaten, eigene öffentliche IP und Unban jedem, der den Port erreicht — nur im vertrauenswürdigen Netz |
 | `COOKIE_SECURE` | – | `false` | `true`, wenn nur über HTTPS erreichbar |
 | `TRUSTED_PROXIES` | – | – | IPs/Netze eures Reverse-Proxys (kommagetrennt); nur diese dürfen die Besucher-IP per `X-Forwarded-For` weitergeben |
 | `SETUP_CODE` | – | *(zufällig, im Log)* | Fester Einrichtungs-Code für das erste Konto statt eines zufälligen |
@@ -367,6 +369,8 @@ Umgebungsvariablen (ohne gemeinsames Präfix).
 - **Einrichtungs-Code** — das erste Konto lässt sich nur mit dem Einmal-Code aus dem Container-Log anlegen, Fremde können eine frische Instanz nicht übernehmen
 - Die Login-Sperre nutzt die **echte Besucher-IP** — ein gefälschter `X-Forwarded-For` zählt nur, wenn er von einem Proxy aus `TRUSTED_PROXIES` kommt
 - Der Exporter läuft als **Benutzer ohne Sonderrechte** (`stm`); die dynamische Whitelist (Schreibzugriff auf CrowdSec-Konfiguration) ist **standardmäßig aus**
+- **Abmelden und Passwort-/2FA-Wechsel beenden Sitzungen** — ein abgemeldetes Cookie gilt sofort nicht mehr; ein Passwort- oder 2FA-Wechsel meldet alle anderen Geräte ab
+- **Strenge Content Security Policy** — keine Inline-Skripte erlaubt (`script-src 'self'`)
 - **Kein Docker-Socket**: Unban spricht mit eigenem Maschinen-Konto die CrowdSec **Local API** an — der Container hat keinen Zugriff auf den Docker-Host
 - **Bewusster Kompromiss** (dokumentiert): Dieses Maschinen-Konto kann CrowdSec-Entscheidungen löschen — behandle Port **8080 wie eine Admin-Oberfläche**, nur im LAN/VPN nutzen, bei Erreichbarkeit von außen hinter HTTPS legen (`COOKIE_SECURE=true`)
 
@@ -435,6 +439,8 @@ You may install and use the software **privately and non-commercially** (e.g. in
 **Not permitted without written permission:** commercial use · copying · modifying · redistributing · incorporating into other projects (including closed source) · selling.
 
 Details: [LICENSE](LICENSE)
+
+Mitgelieferte Fremdbestandteile behalten ihre eigene Lizenz / Bundled third-party parts keep their own license: d3 (ISC), TopoJSON (ISC), Orbitron + Share Tech Mono (SIL OFL 1.1, `assets/fonts/`).
 
 ---
 

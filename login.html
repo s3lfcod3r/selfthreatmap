@@ -7,7 +7,7 @@
 <link rel="icon" type="image/png" href="/assets/logo/shield.png">
 <title>SelfThreatMap — Anmeldung</title>
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&display=swap');
+  @font-face{font-family:'Share Tech Mono';src:url('/assets/fonts/ShareTechMono.ttf') format('truetype');font-weight:400;font-style:normal;font-display:swap;}
   /* Orbitron LOKAL (Self-Marken-Standard, kein Google-Fonts-Zwang) */
   @font-face{font-family:'Orbitron';src:url('/assets/fonts/Orbitron.ttf') format('truetype');font-weight:400 900;font-style:normal;font-display:swap;}
   :root{
@@ -94,36 +94,6 @@
     <button type="submit" data-i18n="login_btn">Anmelden</button>
     <p class="foot" id="foot"></p>
   </form>
-  <script>
-    window.AUTH_PAGE = 'login';
-    var has2fa = false;
-    var q = new URLSearchParams(location.search);
-    var errMode = q.get('error') ? (q.get('retry') ? 'retry' : 'login') : '';
-    var retryN = q.get('retry') || '';
-
-    // Dynamische Texte bei jedem Sprachwechsel neu setzen
-    window.onAuthI18n = function () {
-      var foot = document.getElementById('foot');
-      if (foot) foot.textContent = has2fa ? authT('login_foot_2fa') : authT('login_foot_pw');
-      var e = document.getElementById('err');
-      if (e && errMode) {
-        e.classList.add('show');
-        e.textContent = errMode === 'retry'
-          ? authT('login_retry').replace('{n}', retryN)
-          : authT('login_err');
-      }
-    };
-
-    // Erststart -> Setup; 2FA-Feld nur zeigen wenn aktiviert
-    fetch('/auth/status', {cache:'no-store'}).then(function(r){return r.json();}).then(function(s){
-      if (!s.setup_done) { location.href = '/auth/setup'; return; }
-      if (s.totp_enabled) {
-        has2fa = true;
-        document.getElementById('totp-wrap').style.display = '';
-        document.getElementById('t').setAttribute('required','');
-      }
-      if (window.onAuthI18n) window.onAuthI18n();
-    }).catch(function(){});
-  </script>
+  <script src="/assets/js/auth-login.js"></script>
 </body>
 </html>

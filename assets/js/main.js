@@ -1,0 +1,2278 @@
+// Aus index.html ausgelagert (CSP ohne 'unsafe-inline').
+// ============================================================
+// ⚙️  KONFIGURATION — NUR DIESEN BLOCK ANPASSEN
+// ============================================================
+
+// 1. ⚠️ PFLICHT: IP-Adresse eures Unraid-Servers eintragen
+//    Wie findet ihr die IP? Unraid → Tools → System Information
+//    Oder im Terminal: ip addr | grep inet
+const EXPORTER_URL = 'http://EURE-UNRAID-IP:9456/metrics';
+//  Wird beim Docker-Start automatisch durch entrypoint.sh ersetzt
+
+// Unban-Autorisierung läuft über die Login-Session (Cookie). Kein Token mehr im HTML.
+
+// 2. ⚠️ PFLICHT: Koordinaten eures Servers
+//    → Rechtsklick auf Google Maps → "Was ist hier?" → Zahlen kopieren
+//    → Oder: https://www.latlong.net/ eure Stadt suchen
+let SERVER_LAT   = 0.0;
+let SERVER_LON   = 0.0;
+
+// 3. ℹ️  OPTIONAL: Name der Markierung auf der Karte
+//    Wird als Label neben eurem Server-Punkt angezeigt
+let SERVER_NAME_MAP = 'MEIN-SERVER';
+
+// ============================================================
+// Ab hier nichts mehr ändern
+// ============================================================
+
+const APP_VERSION  = 'v3.2.1';
+let REFRESH_MS   = 30000;
+const localUnbanned = new Set();
+const ARC_FPS      = 30;
+let ROCKET_DURATION_MS = 3200;
+let ROCKET_STAGGER_MS = 420;
+let ROCKET_GLOBAL_GAP_MS = 367; // Mindestabstand zwischen zwei Starts (alle IPs) — ~3 Bögen je 1,1 s wie Honeypot64
+let ROCKET_TAIL_T = 0.13;
+let ROCKET_TAIL_LEGACY_T = 0.06;
+let ROCKET_TAIL_ARC_T = 0.10;
+const ROCKET_STYLE_STORAGE_KEY = 'csThreatMapRocketStyle';
+const MAP_SETTINGS_STORAGE_KEY = 'csThreatMapSettings';
+let ROCKET_LANE_SPREAD = 0;
+let REPLAY_PLAY_MS = 180000;
+let MAX_ACTIVE_ROCKETS = 12;
+let MAX_PENDING_ROCKETS = 36;
+let MAX_ROCKET_SPAWN_BATCH = 3;
+let REPLAY_UI_THROTTLE_MS = 220;
+let FLIGHT_LABEL_THROTTLE_MS = 150;
+// Grundwerte = Profil „Standard“ (Honeypot-Bogen, Takt wie Honeypot64, siehe profiles.js)
+const MAP_SETTINGS_DEFAULTS={
+  refreshMs:30000,maxActiveRockets:12,maxPendingRockets:36,maxSpawnBatch:3,
+  rocketDurationMs:3200,rocketStaggerMs:420,rocketGlobalGapMs:367,replayUiThrottleMs:220,flightLabelThrottleMs:150,
+  rocketSpawnMode:'per_attack',maxQueuePerIp:12,
+  rocketTailClassic:0.13,rocketTailLegacy:0.06,rocketTailArc:0.10,rocketLaneSpread:0,
+  showFlightLabels:true,maxFlightLabels:8,replayDurationMin:3,
+  maxConsoleArcs:150,
+  cityZoomMin:2,cityZoomMax:25,
+  rocketStyle:'hp64',
+  overrideCoords:false,serverLat:'',serverLon:'',serverName:'',
+};
+let mapSettings={...MAP_SETTINGS_DEFAULTS};
+let fetchIntervalId=null;
+let dockerServerCoords={lat:null,lon:null,name:''};
+const CROWDSEC_ARC_COLOR = '#ff9a3c'; // Orange wie CrowdSec Console
+const FIT_ZOOM_BOOST = 1.55;      // für fitMapToPoints (alle Angriffe)
+const FIT_MIN_SCALE = 1.35;
+const HOME_ZOOM_K_DESKTOP = 1.1;  // Standard-Zoom (Console-Übersicht, Bild 2)
+const HOME_ZOOM_K_MOBILE = 1.0;
+const HOME_SCREEN_X_FRAC = 0.48;  // Server horizontal im sichtbaren Kartenbereich
+const HOME_SCREEN_Y_FRAC = 0.28;  // Server höher → Weltkarte füllt Bereich bis zum Logo
+const HOME_PROJ_Y_SHIFT = 0.11;   // Projektion nach oben
+const HOME_TY_NUDGE_PX = 42;      // zusätzlich Karte nach oben schieben
+let rocketStyle='hp64'; // siehe rocket-styles.js (ROCKET_STYLE_IDS) — Standard: Honeypot-Bogen
+const MAP_VIEW_STORAGE_KEY = 'csThreatMapViewPrefs';
+const SHOW_OWN_IP_STORAGE_KEY = 'csThreatMapShowOwnIp';
+const ZOOM_STEP = 0.1;          // +/- Buttons
+let mapViewPrefs={useSavedOnLoad:false,homeK:null,savedView:null};
+let lastAlertsTotal=null;
+let showOwnIp=true;
+let lastWhitelistData=null;
+const AUTO_ZOOM_MIN_MS = 2800;    // Abstand zwischen Auto-Zooms
+const AUTO_ZOOM_MAX_K = 5.5;      // Max. Zoom bei Einzelangriff
+
+const THREAT_TYPES = {
+  cve:  { color:'#ff6a3d', labelDe:'CVE-Exploit', labelEn:'CVE Exploit' },
+  brute:{ color:'#ff5a8a', labelDe:'Brute-Force', labelEn:'Brute Force' },
+  recon:{ color:'#3fb950', labelDe:'Aufklärung', labelEn:'Reconnaissance' },
+  scan: { color:'#1db8d4', labelDe:'Schwachstellen-Scan', labelEn:'Vulnerability Scan' },
+  other:{ color:'#8a9caa', labelDe:'Sonstige', labelEn:'Other' },
+};
+function scenarioCategory(s){const x=(s||'').toLowerCase();if(/cve|exploit|sqli|rce|lfi|rfi/.test(x))return 'cve';if(/ssh|bf|brute|force|login|rdp/.test(x))return 'brute';if(/scan|probing|probe|discovery/.test(x))return 'scan';if(/http|sensitive|recon|path/.test(x))return 'recon';return 'other';}
+// Stil „Honeypot-Bogen“ (hp64): Farben der Honeypot64-Live-Karte (Login, Exploit, Scan, Sondierung, Sonstige)
+const HP64_THREAT_COLORS = { brute:'#ff6b78', cve:'#ffa44f', scan:'#4dd4ec', recon:'#b8c0c8', other:'#74aefe' };
+function threatColor(cat){
+  if(rocketStyle==='hp64'&&HP64_THREAT_COLORS[cat])return HP64_THREAT_COLORS[cat];
+  return THREAT_TYPES[cat]?.color||THREAT_TYPES.other.color;
+}
+function scenarioColor(s){return threatColor(scenarioCategory(s));}
+function threatLabel(cat){const tr=THREAT_TYPES[cat];return tr?(currentLang==='de'?tr.labelDe:tr.labelEn):cat;}
+
+let allEvents=[],liveMode=false,replayPlaying=false,replayRangeH=48,replaySpeed=1;
+let replayLoop=false; // Endlosschleife: Zeitfenster nach Ende automatisch neu abspielen
+let replayCursor=0,replayWinStart=0,replayWinEnd=0,replayLastFrame=0,activeRockets=[],lastReplaySpawnTs=0;
+let lastMetricsText='',replayInitialized=false,replayAutoStarted=false;
+let countriesGeo=null;
+let lastRocketDrawTs=0;
+let lastFlightLabelTs=0;
+let lastReplayUiTs=0;
+let rocketIdSeq=0;
+const pendingRocketsByIp=new Map();
+const rocketLaunchAtByIp=new Map();
+const spawnedRocketKeys=new Set();
+function eventRocketKey(e){
+  const mode=mapSettings.rocketSpawnMode||'per_attack';
+  const ip=e.ip||'?';
+  if(mode==='per_ip')return ip;
+  if(mode==='per_ip_time')return ip+'|'+(e.time_iso||'');
+  return ip+'|'+(e.scenario||'')+'|'+(e.time_iso||'');
+}
+function filterEventsForSpawnMode(events){
+  const mode=mapSettings.rocketSpawnMode||'per_attack';
+  if(mode==='per_attack')return events;
+  const pick={};
+  events.forEach(e=>{
+    const k=eventRocketKey(e);
+    if(!pick[k]||(e.ts||0)>(pick[k].ts||0))pick[k]=e;
+  });
+  return Object.values(pick);
+}
+function updateSpawnModeHint(){
+  const el=document.getElementById('settings-spawn-hint');
+  if(!el)return;
+  const l=LANG[currentLang]||LANG.de;
+  const mode=document.getElementById('set-spawn-mode')?.value||mapSettings.rocketSpawnMode;
+  const key=mode==='per_ip'?'spawn_hint_ip':mode==='per_ip_time'?'spawn_hint_ip_time':'spawn_hint_attack';
+  el.textContent=l[key]||'';
+}
+let autoZoomOn=false;
+let lastAutoZoomTs=0;
+
+const ISO2_NUM={US:'840',CA:'124',MX:'484',BR:'76',AR:'32',GB:'826',DE:'276',FR:'250',NL:'528',BE:'56',ES:'724',IT:'380',PL:'616',RU:'643',UA:'804',CN:'156',IN:'356',JP:'392',KR:'410',AU:'36',ID:'360',SG:'702',HK:'344',TW:'158',TH:'764',VN:'704',MY:'458',PH:'608',PK:'586',IR:'364',IQ:'368',SA:'682',AE:'784',IL:'376',TR:'792',ZA:'710',NG:'566',EG:'818',RO:'642',CZ:'203',SE:'752',NO:'578',DK:'208',FI:'246',AT:'40',CH:'756',PT:'620',GR:'300',HU:'348',RS:'688',BG:'100',HR:'191',SK:'703',LT:'440',LV:'428',EE:'233',IE:'372',NZ:'554',CO:'170',CL:'152',VE:'862',EC:'218',PE:'604',KZ:'398',UZ:'860',BD:'50',NP:'524',MM:'104'};
+function hexToRgba(hex,a){const h=(hex||'#888').replace('#','');const n=parseInt(h.length===3?h.split('').map(c=>c+c).join(''):h,16);return`rgba(${(n>>16)&255},${(n>>8)&255},${n&255},${a})`;}
+function countryHeatFill(n,maxN){const r=n/Math.max(maxN,1);if(r>=0.45)return `rgba(220,40,70,${0.4+0.35*r})`;if(r>=0.15)return `rgba(160,90,220,${0.25+0.3*r})`;return `rgba(70,100,180,${0.2+0.2*r})`;}
+function countryStaticFill(cc,byCo,byCoCat,maxN){
+  const n=byCo[cc]||0;if(!n)return activeMapPalette().land;
+  const r=n/Math.max(maxN,1);
+  const cat=byCoCat[cc]||'other';
+  const col=THREAT_TYPES[cat]?.color||THREAT_TYPES.other.color;
+  return hexToRgba(col,0.22+r*0.42);
+}
+// Stil „Honeypot-Bogen“: Herkunftsländer in 5 Heat-Stufen der Kartenfarbe (logarithmisch, stärkstes Land = 5)
+// — auch während der Animation; das Land des Servers leuchtet, solange ein Bogen dorthin läuft
+let hp64HitOn=false,hp64HomeKey='',hp64HomeId=null;
+function hp64HomeCountryId(){
+  const key=SERVER_LAT+','+SERVER_LON;
+  if(key!==hp64HomeKey&&countriesGeo){
+    hp64HomeKey=key;
+    const f=countriesGeo.find(c=>d3.geoContains(c,[SERVER_LON,SERVER_LAT]));
+    hp64HomeId=f?String(f.id):null;
+  }
+  return hp64HomeId;
+}
+function updateCountryFillsHp64(){
+  const events=liveMode?feedData:getEventsInReplay();
+  const byId={};
+  events.forEach(e=>{const id=ISO2_NUM[e.country];if(id)byId[id]=(byId[id]||0)+1;});
+  const max=Math.max(0,...Object.values(byId));
+  const home=hp64HomeCountryId();
+  const pal=activeMapPalette();
+  mapG.selectAll('.land')
+    .attr('stroke',pal.edge).attr('stroke-width',0.4)
+    .attr('fill',function(d){
+      const id=String(d.id);
+      if(hp64HitOn&&id===home)return pal.hit;
+      const n=byId[id]||0;
+      if(!n)return pal.land;
+      const lvl=max<=1?5:Math.min(5,1+Math.floor(4.999*Math.log(n)/Math.log(max)));
+      return pal.heat[lvl-1];
+    });
+}
+function hp64SetHit(on){
+  if(on===hp64HitOn)return;
+  hp64HitOn=on;
+  if(!mapG||rocketStyle!=='hp64')return;
+  const home=hp64HomeCountryId();
+  if(home)updateCountryFillsHp64();
+}
+function updateCountryFills(){
+  if(!mapG)return;
+  if(rocketStyle==='hp64'){updateCountryFillsHp64();return;}
+  const pal=activeMapPalette();
+  mapG.selectAll('.land').attr('stroke',pal.edge).attr('stroke-width',0.4);
+  if(animOn){mapG.selectAll('.land').attr('fill',pal.land);return;}
+  const events=liveMode?feedData:getEventsInReplay();
+  const byCo={},byCoCat={},catCount={};
+  events.forEach(e=>{
+    byCo[e.country]=(byCo[e.country]||0)+1;
+    const cat=scenarioCategory(e.scenario);
+    if(!catCount[e.country])catCount[e.country]={};
+    catCount[e.country][cat]=(catCount[e.country][cat]||0)+1;
+  });
+  Object.keys(catCount).forEach(cc=>{
+    byCoCat[cc]=Object.entries(catCount[cc]).sort((a,b)=>b[1]-a[1])[0]?.[0]||'other';
+  });
+  const maxC=Math.max(...Object.values(byCo),1);
+  mapG.selectAll('.land').attr('fill',function(d){
+    const id=String(d.id);
+    for(const cc in byCo){if(ISO2_NUM[cc]===id)return countryStaticFill(cc,byCo,byCoCat,maxC);}
+    return pal.land;
+  });
+}
+function labelPxToSvg(px){return px/Math.max(currentScale,0.15);}
+function countryLabelScreenPx(){
+  if(currentScale<1.15)return 0;
+  if(currentScale>=4)return 0;
+  if(currentScale<=1.3)return 13;
+  if(currentScale<=2.2)return 11;
+  return 10;
+}
+function cityLabelScreenPx(){
+  const mn=mapSettings.cityZoomMin??2, mx=mapSettings.cityZoomMax??25;
+  if(currentScale<mn)return 0;
+  if(currentScale>mx)return 0;
+  return Math.min(12,Math.max(8,6+currentScale*0.55));
+}
+function clearArcCanvas(){ctx2d.clearRect(0,0,canvas.width,canvas.height);}
+
+function parseEventTime(iso){if(!iso)return 0;const s=iso.trim().replace(' ','T');const t=Date.parse(/[zZ]$/.test(s)?s:s+'Z');return isNaN(t)?0:t;}
+function fmtReplayClock(ts){return ts?new Date(ts).toLocaleString(currentLang==='de'?'de-DE':'en-GB',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';}
+function clearRocketQueues(){pendingRocketsByIp.clear();rocketLaunchAtByIp.clear();}
+function resetRockets(){activeRockets=[];clearRocketQueues();lastFlightLabelTs=0;}
+function totalPendingRockets(){let n=0;pendingRocketsByIp.forEach(q=>{n+=q.length;});return n;}
+function trimActiveRockets(){
+  while(activeRockets.length>MAX_ACTIVE_ROCKETS)activeRockets.shift();
+}
+// Platz für eine neue Bahn? Sonst wartet sie in der Queue — laufende Bahnen werden nie mittendrin entfernt
+let nextGlobalLaunchAt=0;
+function hasRocketCapacity(){return activeRockets.length<MAX_ACTIVE_ROCKETS&&performance.now()>=nextGlobalLaunchAt;}
+function clearSpawnedRocketKeys(){spawnedRocketKeys.clear();}
+function rocketQueueKey(ev){return ev.ip||'?';}
+function canLaunchRocketNow(ip){return performance.now()>=(rocketLaunchAtByIp.get(ip)||0);}
+function reserveRocketLaunchSlot(ip){
+  const now=performance.now();
+  const next=Math.max(now,rocketLaunchAtByIp.get(ip)||0);
+  rocketLaunchAtByIp.set(ip,next+ROCKET_STAGGER_MS);
+  if(ROCKET_GLOBAL_GAP_MS>0)nextGlobalLaunchAt=now+ROCKET_GLOBAL_GAP_MS;
+}
+function initReplayWindow(){const times=allEvents.map(e=>e.ts).filter(t=>t>0);if(!times.length)return;replayWinEnd=Math.max(...times);replayWinStart=Math.max(Math.min(...times),replayWinEnd-replayRangeH*3600000);replayCursor=replayWinStart;lastReplaySpawnTs=replayWinStart;resetRockets();clearSpawnedRocketKeys();updateReplaySlider();}
+function getEventsInReplay(){let list=allEvents.filter(e=>e.ts>=replayWinStart&&e.ts<=replayCursor);if(activeFilters.country)list=list.filter(d=>d.country===activeFilters.country);if(activeFilters.scenario)list=list.filter(d=>d.scenario===activeFilters.scenario);if(activeFilters.search){const q=activeFilters.search;list=list.filter(d=>(d.ip||'').includes(q)||(d.country||'').toLowerCase().includes(q)||(d.scenario||'').toLowerCase().includes(q));}return list;}
+function aggregateFromEvents(events){const by={};events.forEach(e=>{if(!e.lat&&!e.lon)return;const k=`${e.lat.toFixed(2)},${e.lon.toFixed(2)},${e.scenario}`;if(!by[k])by[k]={...e,count:0};by[k].count++;});return Object.values(by);}
+function getDisplayAttackData(){return liveMode?getFilteredAttackData():aggregateFromEvents(getEventsInReplay());}
+function buildThreatLegend(){
+  const html=Object.keys(THREAT_TYPES).map(k=>`<span class="threat-leg"><span class="threat-leg-dot" style="background:${threatColor(k)}"></span>${threatLabel(k)}</span>`).join('');
+  ['threat-legend','threat-legend-mob'].forEach(id=>{const el=document.getElementById(id);if(el)el.innerHTML=html;});
+}
+function getAlltimeFeedEvents(){
+  return feedData.length?feedData:allEvents;
+}
+function getAlltimeStats(){
+  const events=getAlltimeFeedEvents();
+  let attacks=lastAlertsTotal??'—';
+  if(attacks==='—'&&events.length)attacks=String(events.length);
+  return{
+    attacks,
+    countries:new Set(events.map(e=>e.country).filter(Boolean)).size,
+    scenarios:new Set(events.map(e=>e.scenario).filter(Boolean)).size,
+    uniqueIps:new Set(events.map(e=>e.ip).filter(Boolean)).size,
+  };
+}
+/** Länder-Ranking aus gesamtem Feed (Alltime), unabhängig vom Karten-Zeitfenster. */
+function getAlltimeCountryCounts(){
+  const byC={};
+  getAlltimeFeedEvents().forEach(e=>{
+    const cc=(e.country||'??').toUpperCase();
+    byC[cc]=(byC[cc]||0)+1;
+  });
+  return Object.entries(byC)
+    .map(([country,count])=>({country,count}))
+    .sort((a,b)=>b.count-a.count);
+}
+/** Events im gewählten Karten-Zeitfenster (ZEITRAUM + Replay-Position, ohne Feed-Filter). */
+function getMapWindowEvents(){
+  if(liveMode)return feedData.length?feedData:allEvents;
+  if(replayWinEnd<=replayWinStart)return [];
+  return allEvents.filter(e=>e.ts>=replayWinStart&&e.ts<=replayCursor);
+}
+function getMapWindowStats(){
+  const events=getMapWindowEvents();
+  return{
+    reports:events.length,
+    uniqueIps:new Set(events.map(e=>e.ip).filter(Boolean)).size,
+    scenarios:new Set(events.map(e=>e.scenario).filter(Boolean)).size,
+    countries:new Set(events.map(e=>e.country).filter(Boolean)).size,
+  };
+}
+function formatStatNumber(v){
+  const loc=currentLang==='de'?'de-DE':'en-US';
+  if(typeof v==='number')return v.toLocaleString(loc);
+  const n=parseInt(String(v).replace(/[^\d]/g,''),10);
+  return Number.isFinite(n)?n.toLocaleString(loc):v;
+}
+function updateFooterStats(){
+  const w=getMapWindowStats();
+  const set=(id,val)=>{const el=document.getElementById(id);if(el)el.textContent=val;};
+  const reports=formatStatNumber(w.reports);
+  const ips=formatStatNumber(w.uniqueIps);
+  const scenarios=formatStatNumber(w.scenarios);
+  const countries=formatStatNumber(w.countries);
+  set('fs-alerts',reports);
+  set('fs-ips',ips);
+  set('fs-scenarios',scenarios);
+  set('fs-countries',countries);
+  set('mws-alerts',reports);
+  set('mws-ips',ips);
+  set('mws-scenarios',scenarios);
+  set('mws-countries',countries);
+}
+function updateReplaySlider(){const sl=document.getElementById('replay-slider');if(!sl||replayWinEnd<=replayWinStart)return;sl.value=Math.round(1000*(replayCursor-replayWinStart)/(replayWinEnd-replayWinStart));document.getElementById('replay-clock').textContent=fmtReplayClock(replayCursor);document.getElementById('tl-start').textContent=fmtReplayClock(replayWinStart);document.getElementById('tl-end').textContent=fmtReplayClock(replayWinEnd);}
+function clearFlightLabels(){const layer=document.getElementById('flight-labels-layer');if(layer)layer.innerHTML='';}
+function escTag(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+function flightTagText(r){
+  const cc=(r.country||'??').toUpperCase();
+  const cityRaw=r.city?translateCity(r.city):'';
+  const city=cityRaw.length>20?cityRaw.slice(0,18)+'…':cityRaw;
+  if(city)return `<span class="flight-tag-cc">${escTag(cc)}</span><span class="flight-tag-sep">·</span><span class="flight-tag-city">${escTag(city)}</span>`;
+  const short=countryDisplayName(cc);
+  return `<span class="flight-tag-city">${escTag(short)}</span>`;
+}
+const FLIGHT_LABEL_OFFSETS=[[0,-10],[0,-22],[0,-34],[14,-14],[-14,-14],[22,-26],[-22,-26],[0,-44],[28,-18],[-28,-18],[36,-32],[-36,-32]];
+function layoutFlightLabels(rockets,z){
+  if(mapSettings.showFlightLabels===false)return [];
+  const minDist=currentScale<1.5?44:32;
+  let maxN=mapSettings.maxFlightLabels??8;
+  if(currentScale<1.2)maxN=Math.min(maxN,3);
+  else if(currentScale<2)maxN=Math.min(maxN,5);
+  const ins=getMapChromeInsets();
+  const minX=ins.l+12;
+  const maxX=W-ins.r-72;
+  const minY=ins.t+8;
+  const maxY=H-ins.b-28;
+  const inChrome=(x,y)=>x<minX||x>maxX||y<minY||y>maxY;
+  const placed=[];
+  const out=[];
+  const seenRocket=new Set();
+  const candidates=rockets.filter(r=>r.t>0.04&&r.t<0.97).sort((a,b)=>b.t-a.t);
+  for(const r of candidates){
+    if(out.length>=maxN)break;
+    if(seenRocket.has(r.id))continue;
+    const baseX=r.sx*z.k+z.x,baseY=r.sy*z.k+z.y;
+    const geoKey=`${Math.round(baseX/12)}_${Math.round(baseY/12)}`;
+    if(out.some(o=>o.geoKey===geoKey))continue;
+    let placedOne=false;
+    for(const[ox,oy]of FLIGHT_LABEL_OFFSETS){
+      const x=baseX+ox,y=baseY+oy;
+      if(inChrome(x,y))continue;
+      if(placed.every(p=>Math.hypot(p.x-x,p.y-y)>=minDist)){
+        placed.push({x,y});
+        seenRocket.add(r.id);
+        out.push({r,x,y,geoKey});
+        placedOne=true;
+        break;
+      }
+    }
+    if(!placedOne&&out.length<maxN){
+      let x=Math.max(minX,Math.min(maxX,baseX));
+      let y=Math.max(minY,Math.min(maxY,baseY-10));
+      if(inChrome(x,y)){x=Math.max(minX,baseX+ins.l*0.15);y=Math.max(minY,baseY-10);}
+      seenRocket.add(r.id);
+      out.push({r,x,y,geoKey});
+      placed.push({x,y});
+    }
+  }
+  return out;
+}
+function updateFlightLabels(rockets){
+  const layer=document.getElementById('flight-labels-layer');
+  if(!layer||!baseSvg)return;
+  layer.innerHTML='';
+  if(mapSettings.showFlightLabels===false)return;
+  const z=d3.zoomTransform(baseSvg.node());
+  layoutFlightLabels(rockets,z).forEach(({r,x,y})=>{
+    const cc=r.country||'??';
+    const col=r.col||scenarioColor(r.scenario);
+    const city=r.city?translateCity(r.city):'';
+    const tip=city?`${cc} · ${city}`:(COUNTRY_NAME[cc]||cc);
+    const tag=document.createElement('div');
+    tag.className='flight-tag';
+    tag.style.left=x+'px';
+    tag.style.top=y+'px';
+    tag.style.setProperty('--tag-accent',col);
+    tag.title=tip;
+    tag.innerHTML=`<span class="flight-tag-flag">${FLAG[cc]||'🌐'}</span><span class="flight-tag-line">${flightTagText(r)}</span>`;
+    layer.appendChild(tag);
+  });
+}
+function mapPointScreen(lon,lat,z){
+  const pt=proj([lon,lat]);
+  if(!pt||!z)return null;
+  return{x:pt[0]*z.k+z.x,y:pt[1]*z.k+z.y};
+}
+function isScreenPointObscured(x,y){
+  const ins=getMapChromeInsets();
+  return x<ins.l+24||y<ins.t+16||x>W-ins.r-24||y>H-ins.b-28;
+}
+function nudgeAttackIntoView(lon,lat,opts={}){
+  if(!zoomBeh||!proj||lon==null||lat==null)return;
+  const z=d3.zoomTransform(baseSvg.node());
+  const scr=mapPointScreen(lon,lat,z);
+  if(!scr||!isScreenPointObscured(scr.x,scr.y))return;
+  const ins=getMapChromeInsets();
+  const visCx=ins.l+(W-ins.l-ins.r)/2;
+  const visCy=ins.t+(H-ins.t-ins.b)*0.45;
+  const tx=z.x+(visCx-scr.x);
+  const ty=z.y+(visCy-scr.y);
+  const t=d3.zoomIdentity.translate(tx,ty).scale(z.k);
+  fitTransform=t;
+  baseSvg.transition().duration(opts.duration||550).ease(d3.easeCubicInOut)
+    .call(zoomBeh.transform,t);
+}
+function maybeAutoZoomToAttack(ev){
+  if(!liveMode)return; // Replay soll Home-Übersicht nicht zerren
+  if(!autoZoomOn||userHasZoomed||!ev||ev.lon==null||ev.lat==null)return;
+  if(!animOn)return;
+  const now=Date.now();
+  if(now-lastAutoZoomTs<AUTO_ZOOM_MIN_MS)return;
+  lastAutoZoomTs=now;
+  zoomToAttackPoint(ev.lon,ev.lat);
+}
+function zoomToAttackPoint(lon,lat,opts={}){
+  if(!zoomBeh||!proj)return;
+  const origin=proj([lon,lat]);
+  const srv=proj([SERVER_LON,SERVER_LAT]);
+  if(!origin)return;
+  const pts=srv&&opts.includeServer!==false?[origin,srv]:[origin];
+  const xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]);
+  let x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
+  const minSpan=45;
+  if(x1-x0<minSpan){const c=(x0+x1)/2;x0=c-minSpan/2;x1=c+minSpan/2;}
+  if(y1-y0<minSpan){const c=(y0+y1)/2;y0=c-minSpan/2;y1=c+minSpan/2;}
+  const ins=getMapChromeInsets();
+  const visW=W-ins.l-ins.r;
+  const visH=H-ins.t-ins.b;
+  const pad=opts.pad||(window.innerWidth<=680?32:48);
+  const rangeX=x1-x0||1,rangeY=y1-y0||1;
+  let k=Math.min((visW-pad*2)/rangeX,(visH-pad*2)/rangeY,AUTO_ZOOM_MAX_K);
+  k=Math.max(k,opts.minK||2.4);
+  const cx=(x0+x1)/2,cy=(y0+y1)/2;
+  const visCx=ins.l+visW/2;
+  const visCy=ins.t+visH*0.45;
+  const tx=visCx-cx*k;
+  const ty=visCy-cy*k;
+  const t=d3.zoomIdentity.translate(tx,ty).scale(k);
+  fitTransform=t;
+  baseSvg.transition().duration(opts.duration||750).ease(d3.easeCubicInOut)
+    .call(zoomBeh.transform,t);
+}
+function quadPoint(p,t){const u=1-t;return{x:u*u*p.sx+2*u*t*p.cpx+t*t*p.ex,y:u*u*p.sy+2*u*t*p.cpy+t*t*p.ey};}
+function refreshMapFromData(){
+  attackData=liveMode?parseMetrics(lastMetricsText):aggregateFromEvents(getEventsInReplay());
+  enrichAttackData();
+  buildArcPaths();
+  renderDots();
+  renderMapPanels();
+  updateCountryFills();
+  if(!linesOn){clearArcCanvas();clearFlightLabels();return;}
+  if(rocketStyle==='arc'){
+    if(animOn)startAnimLoop();
+    else drawCrowdSecRockets(performance.now());
+    return;
+  }
+  if(!animOn){clearArcCanvas();clearFlightLabels();return;}
+  if(liveMode)spawnLiveRocketsFromFeed();
+  else if(!replayPlaying&&replayWinEnd>replayWinStart&&replayCursor>=replayWinEnd)spawnRocketsFromFeed();
+  if(animOn)startAnimLoop();
+  else clearArcCanvas();
+}
+function updateReplayControlsUI(){
+  const live=document.getElementById('mode-live-btn');
+  const bar=document.getElementById('replay-bar');
+  const playing=replayPlaying&&!liveMode;
+  if(live)live.classList.toggle('active',!!liveMode);
+  if(bar){
+    bar.classList.toggle('is-live',!!liveMode);
+    bar.classList.toggle('is-replay',!liveMode);
+    bar.classList.toggle('is-playing',playing);
+  }
+}
+function playReplay(){
+  if(replayWinEnd<=replayWinStart&&!allEvents.length)return;
+  if(liveMode){
+    liveMode=false;
+    document.getElementById('mode-live-btn')?.classList.remove('active');
+    initReplayWindow();
+  }
+  if(replayCursor>=replayWinEnd){
+    replayCursor=replayWinStart;
+    lastReplaySpawnTs=replayWinStart;
+    resetRockets();
+    clearSpawnedRocketKeys();
+    updateReplaySlider();
+  }
+  replayPlaying=true;
+  updateReplayControlsUI();
+  startReplayLoop();
+}
+function stopReplay(){
+  replayPlaying=false;
+  if(animRAF){cancelAnimationFrame(animRAF);animRAF=null;}
+  updateReplayControlsUI();
+  if(!liveMode){
+    refreshMapFromData();
+    if(animOn&&linesOn)drawReplayFrame(performance.now());
+  }
+}
+function enterLiveMode(){
+  if(liveMode)return;
+  liveMode=true;
+  replayPlaying=false;
+  if(animRAF){cancelAnimationFrame(animRAF);animRAF=null;}
+  document.getElementById('mode-live-btn')?.classList.add('active');
+  feedData.forEach(e=>spawnedRocketKeys.add(eventRocketKey(e)));
+  const clk=document.getElementById('replay-clock');
+  if(clk)clk.textContent=t('live_clock');
+  updateReplayControlsUI();
+  refreshMapFromData();
+  if(animOn&&linesOn)startAnimLoop();
+}
+function syncReplayLoopUI(){
+  const b=document.getElementById('replay-loop-btn');
+  if(!b)return;
+  b.classList.toggle('active',!!replayLoop);
+  b.setAttribute('aria-pressed',replayLoop?'true':'false');
+}
+function toggleReplayLoop(){
+  replayLoop=!replayLoop;
+  try{localStorage.setItem('stmReplayLoop',replayLoop?'1':'0');}catch(e){}
+  syncReplayLoopUI();
+  // Wenn Loop aktiviert wird und das Fenster bereits am Ende steht: direkt weiterlaufen
+  if(replayLoop&&!liveMode&&!replayPlaying&&replayWinEnd>replayWinStart&&replayCursor>=replayWinEnd){
+    playReplay();
+  }
+}
+function setupReplayControls(){
+  buildThreatLegend();
+  document.getElementById('replay-play-btn')?.addEventListener('click',playReplay);
+  document.getElementById('replay-stop-btn')?.addEventListener('click',stopReplay);
+  document.getElementById('mode-live-btn')?.addEventListener('click',enterLiveMode);
+  document.getElementById('replay-loop-btn')?.addEventListener('click',toggleReplayLoop);
+  try{replayLoop=localStorage.getItem('stmReplayLoop')==='1';}catch(e){}
+  syncReplayLoopUI();
+  document.querySelectorAll('[data-speed]').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('[data-speed]').forEach(x=>x.classList.remove('active'));b.classList.add('active');replaySpeed=parseFloat(b.dataset.speed);}));
+  document.querySelectorAll('[data-range]').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('[data-range]').forEach(x=>x.classList.remove('active'));b.classList.add('active');replayRangeH=parseInt(b.dataset.range,10);initReplayWindow();refreshMapFromData();}));
+  updateReplayControlsUI();
+  document.getElementById('replay-slider')?.addEventListener('input',e=>{
+    if(replayWinEnd<=replayWinStart)return;
+    if(liveMode){
+      liveMode=false;
+      document.getElementById('mode-live-btn')?.classList.remove('active');
+      updateReplayControlsUI();
+    }
+    replayPlaying=false;
+    updateReplayControlsUI();
+    replayCursor=replayWinStart+(parseInt(e.target.value,10)/1000)*(replayWinEnd-replayWinStart);
+    lastReplaySpawnTs=replayWinStart;
+    resetRockets();
+    clearSpawnedRocketKeys();
+    document.getElementById('replay-clock').textContent=fmtReplayClock(replayCursor);
+    refreshMapFromData();
+  });
+}
+
+// ── COMPACT LAYOUT (Handy + Tablet ≤900px) ──
+const COMPACT_MAX_W=900;
+let layoutModeSig=null;
+let compactMapFitTimer=null;
+function isCompactLayout(){return window.innerWidth<=COMPACT_MAX_W;}
+function getHomeFitParams(){
+  const compact=isCompactLayout();
+  return{
+    xFrac:compact?0.5:HOME_SCREEN_X_FRAC,
+    yFrac:compact?0.36:HOME_SCREEN_Y_FRAC,
+    tyNudge:compact?10:HOME_TY_NUDGE_PX,
+    projShift:compact?0.07:HOME_PROJ_Y_SHIFT,
+    defaultK:compact?HOME_ZOOM_K_MOBILE:HOME_ZOOM_K_DESKTOP,
+  };
+}
+function scheduleCompactMapFit(){
+  clearTimeout(compactMapFitTimer);
+  compactMapFitTimer=setTimeout(()=>{
+    if(!mapWrap||mapWrap.clientWidth<50||mapWrap.clientHeight<50)return;
+    const w=mapWrap.clientWidth,h=mapWrap.clientHeight;
+    const prev=scheduleCompactMapFit._last||{w:0,h:0};
+    const sizeChanged=Math.abs(w-prev.w)>10||Math.abs(h-prev.h)>10;
+    scheduleCompactMapFit._last={w,h};
+    setupProj();
+    resetRockets();
+    clearFlightLabels();
+    clearArcCanvas();
+    if(!baseSvg||!worldData)return;
+    baseSvg.selectAll('*').remove();
+    drawBaseMap();
+    if(isCompactLayout()&&sizeChanged)userHasZoomed=false;
+    renderDots();
+    if(!userHasZoomed)applyInitialMapView();
+    else{
+      const tr=d3.zoomTransform(baseSvg.node());
+      mapG.attr('transform',tr);
+      dotG.attr('transform',tr);
+      currentScale=tr.k;currentTx=tr.x;currentTy=tr.y;
+      updateServerScale();
+      updateZoomLevel(tr.k);
+    }
+    updateCountryFills();
+    if(animOn&&linesOn)startAnimLoop();
+  },120);
+}
+function syncCompactLayout(){
+  const sh=document.getElementById('mob-sheet');
+  const lay=document.getElementById('layout');
+  if(!lay)return;
+  const sig=isCompactLayout()?'compact':'wide';
+  const modeChanged=layoutModeSig!==null&&layoutModeSig!==sig;
+  layoutModeSig=sig;
+  if(!isCompactLayout()){
+    lay.style.bottom='';
+    if(sh)sh.style.height='';
+    if(modeChanged){
+      userHasZoomed=false;
+      scheduleCompactMapFit();
+    }
+    return;
+  }
+  if(!sh)return;
+  const h=sh.offsetHeight;
+  if(h>80){
+    lay.style.bottom=h+'px';
+    sh.style.height='';
+  }else{
+    const px=Math.round(window.innerHeight*0.54);
+    sh.style.height=px+'px';
+    lay.style.bottom=px+'px';
+  }
+  if(modeChanged)userHasZoomed=false;
+  scheduleCompactMapFit();
+}
+(function initCompactLayoutSync(){
+  syncCompactLayout();
+  window.addEventListener('load',syncCompactLayout);
+  window.addEventListener('resize',syncCompactLayout);
+  setTimeout(syncCompactLayout,100);
+  setTimeout(syncCompactLayout,500);
+  const sh=document.getElementById('mob-sheet');
+  if(sh&&window.ResizeObserver){
+    new ResizeObserver(syncCompactLayout).observe(sh);
+  }
+  const mw=document.getElementById('map-wrap');
+  if(mw&&window.ResizeObserver){
+    new ResizeObserver(()=>{
+      if(!isCompactLayout())return;
+      scheduleCompactMapFit();
+    }).observe(mw);
+  }
+})();
+
+// ── TRANSLATIONS ──
+const LANG = {
+  de: {
+    title:       'Self<span>ThreatMap</span>',
+    attacks:     'ANGRIFFE',
+    countries:   'LÄNDER',
+    scenarios:   'SZENARIEN',
+    live:        'LIVE',
+    feed:        '▶ FEED',
+    top10:       '🏆 TOP 10',
+    all:         '🌍 ALLE',
+    sort:        'SORTIERUNG:',
+    newest:      '▼ NEUESTE',
+    oldest:      '▲ ÄLTESTE',
+    anim_off:    'ANIMATION',
+    anim_on:     'ANIMATION',
+    lines_off:   'ANGRIFFE',
+    lines_on:    'ANGRIFFE',
+    autozoom_on: 'ZOOM AUTO',
+    autozoom_off:'ZOOM AUTO',
+    rocket_style_new:'Neu (Schweif + Verlauf)',
+    rocket_style_arc:'Console (gestrichelte Bögen)',
+    rocket_style_legacy:'Minimal (kurzer Strich)',
+    settings_btn:'EINST.',
+    settings_title:'Einstellungen',
+    settings_sec_perf:'Leistung & Daten',
+    settings_sec_anim:'Animation',
+    settings_sec_map:'Karte / Server',
+    set_refresh:'Feed aktualisieren (Sek.)',
+    set_max_active:'Max. Raketen gleichzeitig',
+    set_max_pending:'Max. Warteschlange',
+    set_max_batch:'Raketen pro Schwung',
+    set_preset:'Voreinstellung',
+    set_duration:'Flugdauer (Sek.)',
+    set_stagger:'Abstand gleiche IP (ms)',
+    set_ui_throttle:'Karten-Update Replay (ms)',
+    set_label_throttle:'Flight-Labels (ms)',
+    set_override:'Eigene Koordinaten (überschreibt Docker)',
+    set_lat:'Breitengrad (LAT)',
+    set_lon:'Längengrad (LON)',
+    set_name:'Anzeigename',
+    settings_coords_hint:'Docker: {lat}, {lon} — nur bei deaktivierter Überschreibung aktiv.',
+    settings_reset:'Standard',
+    settings_cancel:'Abbrechen',
+    settings_save:'Speichern',
+    settings_sec_rockets:'Raketen-Logik',
+    set_spawn_mode:'Rakete auslösen pro',
+    spawn_hint_attack:'Jeder Angriff im Feed (IP + Szenario + Zeit) = eigene Rakete.',
+    spawn_hint_ip_time:'Gleiche IP zur gleichen Zeit = eine Rakete (mehrere Szenarien zusammen).',
+    spawn_hint_ip:'Pro IP nur eine Rakete — viele Angriffe derselben IP = ein Flug, Rest in Warteschlange.',
+    set_queue_ip:'Max. Warteschlange pro IP',
+    set_rocket_style_sel:'Raketen-Stil',
+    spawn_mode_attack:'Angriff (IP + Szenario + Zeit)',
+    spawn_mode_ip_time:'IP + Zeitstempel',
+    spawn_mode_ip:'nur IP',
+    set_tail:'Schweif-Länge Neu (%)',
+    set_lane:'Bahn-Abstand (px)',
+    set_max_arcs:'Max. Console-Bögen',
+    set_show_labels:'Flight-Labels anzeigen',
+    set_max_labels:'Max. Flight-Labels',
+    set_replay_min:'Replay-Dauer bei 1× (Min.)',
+    settings_nav_perf:'Leistung',
+    settings_nav_anim:'Animation',
+    settings_nav_rockets:'Raketen',
+    settings_nav_map:'Karte',
+    settings_preset_hint:'Preset setzt nur Leistungswerte. Danach gern fein anpassen.',
+    server_lbl:  SERVER_NAME_MAP,
+    zoom_lbl:    'ZOOM',
+    lookup:      'IP NACHSCHLAGEN',
+    goto_map:    'AUF KARTE',
+    close:       '✕ SCHLIESSEN',
+    unban:       'IP entsperren',
+    leg_1_4:     '1–4 ANGRIFFE',
+    leg_5_9:     '5–9 ANGRIFFE',
+    leg_10_19:   '10–19 ANGRIFFE',
+    leg_20:      '20+ ANGRIFFE',
+    leg_server:  'SERVER',
+    leg_click:   '| KLICK AUF PUNKT = DETAILS',
+    top_scenarios:'TOP-SZENARIEN',
+    malevolent_ips:'BÖSWILLIGE IPS',
+    top_origins:'TOP-HERKUNFTEN',
+    fs_alerts:'MELDUNGEN',
+    fs_ips:'EINDEUTIGE IPS',
+    fs_scenarios:'SZENARIEN',
+    fs_countries:'LÄNDER',
+    lbl_speed:'TEMPO',
+    lbl_range:'ZEITRAUM',
+    mob_lbl_alltime:'GESAMT (ALLTIME)',
+    map_window_title:'ZEITFENSTER · KARTE',
+    replay_play_title:'Wiedergabe starten',
+    replay_stop_title:'Wiedergabe stoppen',
+    live_lbl:'LIVE',
+    live_clock:'● LIVE',
+    entries:     (s,e,t) => `${s}–${e} von ${t} Einträgen`,
+    top_list_empty:'Keine Alltime-Daten — Feed lädt…',
+    prev:        '◀',
+    next:        '▶',
+    error_conn:  'VERBINDUNGSFEHLER: ',
+    error_prefix:'FEHLER: ',
+    load_init:   'INITIALISIERUNG',
+    load_map:    'KARTENDATEN WERDEN GELADEN…',
+    load_feed:   'VERBINDUNG ZUM BEDROHUNGS-FEED…',
+    time_icon:   '🕐',
+    scenario_icon:'⚡',
+    subnet_icon: '📡',
+    sparkline:   'ANGRIFFE / STUNDE',
+    search_ph:   '🔍  IP, LAND, SZENARIO…',
+    theme_lbl:   'THEMA:',
+    theme_cyan:  'CYAN',
+    theme_alarm: 'ALARM',
+    theme_matrix:'MATRIX',
+    theme_amber: 'AMBER',
+    csv_btn:     '↓ CSV',
+    csv_title:   'Feed als CSV exportieren',
+    tip_close:   'Schließen',
+    tip_click:   'KLICK FÜR DETAILS',
+    live_title:  'Live-Feed — aktuelle Angriffe in Echtzeit',
+    home_zoom:   'Zum Server-Standort',
+    zoom_prefs_title:'Karten-Zoom speichern',
+    zoom_prefs_use:'Beim Laden gespeicherte Ansicht',
+    zoom_prefs_save:'Ansicht speichern',
+    zoom_prefs_reset:'Zurücksetzen',
+    zoom_prefs_home:'Standard-Zoom (⌂):',
+    zoom_prefs_saved:(k)=>`Gespeichert: ${k.toFixed(1)}×`,
+    zoom_prefs_none:'Keine gespeicherte Ansicht',
+    zoom_prefs_ok:'Ansicht gespeichert',
+    zoom_prefs_saved_desktop_only:'Gespeicherte Ansicht nur am Desktop (Handy: ⌂)',
+    anim_title:  'Animierte Karte (Replay/Live) vs. statische Heatmap',
+    lines_title: 'Angriffe auf der Karte ein/aus',
+    autozoom_title:'Bei Angriff automatisch in die Region zoomen',
+    wl_title:    'Whitelist-Status',
+    wl_na:       'Whitelist: n/a',
+    wl_err:      '⚠️ Whitelist-Fehler',
+    wl_updated:  (ip) => `🔄 ${ip} aktualisiert`,
+    wl_check:    (c,ch) => `Letzter Check: ${c}${ch ? ' | Geändert: '+ch : ''}`,
+    show_own_ip_on:'EIGENE IP AN',
+    show_own_ip_off:'EIGENE IP AUS',
+    show_own_ip_title:'Eigene IP in der Ecke ein-/ausblenden',
+    wl_ip_hidden:'🛡️ IP ausgeblendet',
+    filter_country: (cc) => `Klick: nur ${cc} anzeigen`,
+    filter_scenario:'Klick: nach Szenario filtern',
+    unban_active:  'Aktiver Ban — entsperren',
+    unban_history: 'Historie löschen',
+    lookup_title:  'IP nachschlagen',
+    map_title:     'Auf Karte zeigen',
+    unban_confirm1:(ip) => `🔓 IP ${ip} wirklich entsperren?\n\nDiese IP wird aus allen aktiven CrowdSec-Bans entfernt.`,
+    unban_confirm2:(ip) => `⚠️ Letzte Warnung!\n\nIP: ${ip}\n\nSicher entsperren? Diese Aktion kann nicht rückgängig gemacht werden.`,
+    unban_fail:    'Unban fehlgeschlagen',
+    unban_conn:    'Verbindungsfehler zum Exporter',
+    csv_headers:   ['IP','Land','Stadt','ASN','AS-Name','Szenario','Anzahl','Zeit'],
+    range_labels:  {'168':'7T','720':'1M','4320':'6M','8760':'12M','17520':'2J','26280':'3J','35040':'4J','43800':'5J','52560':'6J'},
+  },
+  en: {
+    title:       'Self<span>ThreatMap</span>',
+    attacks:     'ATTACKS',
+    countries:   'COUNTRIES',
+    scenarios:   'SCENARIOS',
+    live:        'LIVE',
+    feed:        '▶ FEED',
+    top10:       '🏆 TOP 10',
+    all:         '🌍 ALL',
+    sort:        'SORT:',
+    newest:      '▼ NEWEST',
+    oldest:      '▲ OLDEST',
+    anim_off:    'ANIMATION',
+    anim_on:     'ANIMATION',
+    lines_off:   'FLIGHTS',
+    lines_on:    'FLIGHTS',
+    autozoom_on: 'ZOOM AUTO',
+    autozoom_off:'ZOOM AUTO',
+    rocket_style_new:'New (gradient tail)',
+    rocket_style_arc:'Console (dashed arcs)',
+    rocket_style_legacy:'Minimal (short line)',
+    settings_btn:'SETTINGS',
+    settings_title:'Settings',
+    settings_sec_perf:'Performance & data',
+    settings_sec_anim:'Animation',
+    settings_sec_map:'Map / server',
+    set_refresh:'Refresh feed (sec)',
+    set_max_active:'Max simultaneous rockets',
+    set_max_pending:'Max queue size',
+    set_max_batch:'Rockets per batch',
+    set_preset:'Preset',
+    set_duration:'Flight duration (sec)',
+    set_stagger:'Gap same IP (ms)',
+    set_ui_throttle:'Map refresh replay (ms)',
+    set_label_throttle:'Flight labels (ms)',
+    set_override:'Custom coordinates (overrides Docker)',
+    set_lat:'Latitude (LAT)',
+    set_lon:'Longitude (LON)',
+    set_name:'Display name',
+    settings_coords_hint:'Docker: {lat}, {lon} — used when override is off.',
+    settings_reset:'Defaults',
+    settings_cancel:'Cancel',
+    settings_save:'Save',
+    settings_sec_rockets:'Rocket logic',
+    set_spawn_mode:'Trigger rocket per',
+    spawn_hint_attack:'Each feed entry (IP + scenario + time) = one rocket.',
+    spawn_hint_ip_time:'Same IP at same time = one rocket (multiple scenarios merged).',
+    spawn_hint_ip:'One rocket per IP — repeated attacks queue behind the first.',
+    set_queue_ip:'Max queue per IP',
+    set_rocket_style_sel:'Rocket style',
+    spawn_mode_attack:'Attack (IP + scenario + time)',
+    spawn_mode_ip_time:'IP + timestamp',
+    spawn_mode_ip:'IP only',
+    set_tail:'Tail length new (%)',
+    set_lane:'Path offset (px)',
+    set_max_arcs:'Max console arcs',
+    set_show_labels:'Show flight labels',
+    set_max_labels:'Max flight labels',
+    set_replay_min:'Replay duration at 1× (min)',
+    settings_nav_perf:'Performance',
+    settings_nav_anim:'Animation',
+    settings_nav_rockets:'Rockets',
+    settings_nav_map:'Map',
+    settings_preset_hint:'Preset updates performance fields only. Fine-tune afterwards.',
+    server_lbl:  SERVER_NAME_MAP,
+    zoom_lbl:    'ZOOM',
+    lookup:      'LOOKUP IP',
+    goto_map:    'ON MAP',
+    close:       '✕ CLOSE',
+    unban:       'Unban IP',
+    leg_1_4:     '1–4 ATTACKS',
+    leg_5_9:     '5–9 ATTACKS',
+    leg_10_19:   '10–19 ATTACKS',
+    leg_20:      '20+ ATTACKS',
+    leg_server:  'SERVER',
+    leg_click:   '| CLICK POINT = DETAILS',
+    top_scenarios:'TOP SCENARIOS',
+    malevolent_ips:'MALEVOLENT IPS',
+    top_origins:'TOP ATTACK ORIGINS',
+    fs_alerts:'ALERTS',
+    fs_ips:'UNIQUE IPS',
+    fs_scenarios:'SCENARIOS',
+    fs_countries:'COUNTRIES',
+    lbl_speed:'SPEED',
+    lbl_range:'RANGE',
+    mob_lbl_alltime:'TOTAL (ALLTIME)',
+    map_window_title:'MAP WINDOW',
+    replay_play_title:'Start replay',
+    replay_stop_title:'Stop replay',
+    live_lbl:'LIVE',
+    live_clock:'● LIVE',
+    autozoom_on: 'AUTO ZOOM',
+    autozoom_off:'AUTO ZOOM',
+    entries:     (s,e,t) => `${s}–${e} of ${t} entries`,
+    top_list_empty:'No all-time data — loading feed…',
+    prev:        '◀',
+    next:        '▶',
+    error_conn:  'CONNECTION ERROR: ',
+    error_prefix:'ERROR: ',
+    load_init:   'INITIALIZING',
+    load_map:    'LOADING MAP DATA…',
+    load_feed:   'CONNECTING TO THREAT FEED…',
+    time_icon:   '🕐',
+    scenario_icon:'⚡',
+    subnet_icon: '📡',
+    sparkline:   'ATTACKS / HOUR',
+    search_ph:   '🔍  IP, COUNTRY, SCENARIO…',
+    theme_lbl:   'THEME:',
+    theme_cyan:  'CYAN',
+    theme_alarm: 'ALERT',
+    theme_matrix:'MATRIX',
+    theme_amber: 'AMBER',
+    csv_btn:     '↓ CSV',
+    csv_title:   'Export feed as CSV',
+    tip_close:   'Close',
+    tip_click:   'CLICK FOR DETAILS',
+    live_title:  'Live feed — current attacks in real time',
+    home_zoom:   'Go to server',
+    zoom_prefs_title:'Save map zoom',
+    zoom_prefs_use:'Use saved view on load',
+    zoom_prefs_save:'Save current view',
+    zoom_prefs_reset:'Reset defaults',
+    zoom_prefs_home:'Default zoom (⌂):',
+    zoom_prefs_saved:(k)=>`Saved: ${k.toFixed(1)}×`,
+    zoom_prefs_none:'No saved view',
+    zoom_prefs_ok:'View saved',
+    zoom_prefs_saved_desktop_only:'Saved view: desktop only (mobile: use ⌂)',
+    anim_title:  'Animated map (replay/live) vs. static heatmap',
+    lines_title: 'Attack flights (rockets) on/off',
+    autozoom_title:'Auto-zoom to attack region',
+    wl_title:    'Whitelist status',
+    wl_na:       'Whitelist: n/a',
+    wl_err:      '⚠️ Whitelist error',
+    wl_updated:  (ip) => `🔄 ${ip} updated`,
+    wl_check:    (c,ch) => `Last check: ${c}${ch ? ' | Changed: '+ch : ''}`,
+    show_own_ip_on:'SHOW OWN IP',
+    show_own_ip_off:'HIDE OWN IP',
+    show_own_ip_title:'Show or hide your IP in the footer',
+    wl_ip_hidden:'🛡️ IP hidden',
+    filter_country: (cc) => `Click: show only ${cc}`,
+    filter_scenario:'Click: filter by scenario',
+    unban_active:  'Active ban — unban',
+    unban_history: 'Clear history',
+    lookup_title:  'Look up IP',
+    map_title:     'Show on map',
+    unban_confirm1:(ip) => `🔓 Really unban IP ${ip}?\n\nThis IP will be removed from all active CrowdSec bans.`,
+    unban_confirm2:(ip) => `⚠️ Final warning!\n\nIP: ${ip}\n\nAre you sure? This cannot be undone.`,
+    unban_fail:    'Unban failed',
+    unban_conn:    'Connection error to exporter',
+    csv_headers:   ['IP','Country','City','ASN','AS Name','Scenario','Count','Time'],
+    range_labels:  {'168':'7D','720':'1M','4320':'6M','8760':'12M','17520':'2Y','26280':'3Y','35040':'4Y','43800':'5Y','52560':'6Y'},
+  }
+};
+let currentLang = 'LANGUAGE_PLACEHOLDER'; // wird durch entrypoint.sh ersetzt
+
+function normalizeLang(){
+  let saved=''; try{saved=(localStorage.getItem('stmLang')||'').toLowerCase().trim();}catch(e){}
+  const docker=String(currentLang||'').toLowerCase().trim();
+  // Gespeicherte Sprache (In-App-Umschalter) hat Vorrang, dann Docker-LANGUAGE, sonst Deutsch
+  let lang = (saved && LANG[saved]) ? saved : (LANG[docker] ? docker : 'de');
+  currentLang=lang;
+  document.documentElement.lang=lang;
+}
+const CITY_NAMES_DE = {
+  "Antwerp": "Antwerpen", "Athens": "Athen", "Beijing": "Peking",
+  "Belgrade": "Belgrad", "Brasov": "Kronstadt", "Brno": "Brünn",
+  "Brussels": "Brüssel", "Bucharest": "Bukarest", "Cheb": "Eger",
+  "Cologne": "Köln", "Copenhagen": "Kopenhagen", "Dusseldorf": "Düsseldorf",
+  "Florence": "Florenz", "Gdansk": "Danzig", "Geneva": "Genf",
+  "Genoa": "Genua", "Ghent": "Gent", "Gothenburg": "Göteborg",
+  "Katowice": "Kattowitz", "Krakow": "Krakau", "Kyiv": "Kiew",
+  "Liege": "Lüttich", "Lisbon": "Lissabon", "Lubeck": "Lübeck",
+  "Malmo": "Malmö", "Milan": "Mailand", "Moscow": "Moskau",
+  "Munich": "München", "Naples": "Neapel", "Nuremberg": "Nürnberg",
+  "Plzen": "Pilsen", "Prague": "Prag", "Rome": "Rom",
+  "Saint Petersburg": "Sankt Petersburg", "Seville": "Sevilla",
+  "Strasbourg": "Straßburg", "Szczecin": "Stettin", "Tokyo": "Tokio",
+  "Venice": "Venedig", "Vienna": "Wien", "Warsaw": "Warschau",
+  "Wroclaw": "Breslau", "Zurich": "Zürich",
+};
+
+function translateCity(city) {
+  if (!city) return city;
+  if (currentLang === 'de' && CITY_NAMES_DE[city]) return CITY_NAMES_DE[city];
+  return city;
+}
+
+function t(key, ...args){
+  const tr=LANG[currentLang]||LANG.de;
+  const v=tr[key];
+  if(typeof v==='function') return v(...args);
+  return v!=null?v:key;
+}
+
+
+// toggleLang entfernt — Sprache wird über LANGUAGE Docker-Variable gesetzt
+
+const FLAG={AF:'🇦🇫',AL:'🇦🇱',DZ:'🇩🇿',AR:'🇦🇷',AM:'🇦🇲',AU:'🇦🇺',AT:'🇦🇹',AZ:'🇦🇿',BD:'🇧🇩',BY:'🇧🇾',BE:'🇧🇪',BR:'🇧🇷',BG:'🇧🇬',CA:'🇨🇦',CL:'🇨🇱',CN:'🇨🇳',CO:'🇨🇴',HR:'🇭🇷',CZ:'🇨🇿',DK:'🇩🇰',EG:'🇪🇬',EE:'🇪🇪',FI:'🇫🇮',FR:'🇫🇷',DE:'🇩🇪',GR:'🇬🇷',HK:'🇭🇰',HU:'🇭🇺',IN:'🇮🇳',ID:'🇮🇩',IR:'🇮🇷',IQ:'🇮🇶',IE:'🇮🇪',IL:'🇮🇱',IT:'🇮🇹',JP:'🇯🇵',KZ:'🇰🇿',KR:'🇰🇷',LV:'🇱🇻',LT:'🇱🇹',MY:'🇲🇾',MX:'🇲🇽',MD:'🇲🇩',NL:'🇳🇱',NZ:'🇳🇿',NG:'🇳🇬',NO:'🇳🇴',PK:'🇵🇰',PL:'🇵🇱',PT:'🇵🇹',RO:'🇷🇴',RU:'🇷🇺',SA:'🇸🇦',RS:'🇷🇸',SG:'🇸🇬',SK:'🇸🇰',ZA:'🇿🇦',ES:'🇪🇸',SE:'🇸🇪',CH:'🇨🇭',TW:'🇹🇼',TH:'🇹🇭',TR:'🇹🇷',UA:'🇺🇦',AE:'🇦🇪',GB:'🇬🇧',US:'🇺🇸',UZ:'🇺🇿',VN:'🇻🇳',BA:'🇧🇦',MK:'🇲🇰',MA:'🇲🇦',TN:'🇹🇳',LB:'🇱🇧',KW:'🇰🇼',QA:'🇶🇦',OM:'🇴🇲',JO:'🇯🇴',SY:'🇸🇾',LY:'🇱🇾',KH:'🇰🇭',LU:'🇱🇺',SI:'🇸🇮',MN:'🇲🇳'};
+
+const COUNTRY_NAME={
+  AF:'Afghanistan',AL:'Albania',DZ:'Algeria',AR:'Argentina',AM:'Armenia',
+  AU:'Australia',AT:'Austria',AZ:'Azerbaijan',BD:'Bangladesh',BY:'Belarus',
+  BE:'Belgium',BR:'Brazil',BG:'Bulgaria',CA:'Canada',CL:'Chile',
+  CN:'China',CO:'Colombia',HR:'Croatia',CZ:'Czech Rep.',DK:'Denmark',
+  EG:'Egypt',EE:'Estonia',FI:'Finland',FR:'France',DE:'Germany',
+  GR:'Greece',HK:'Hong Kong',HU:'Hungary',IN:'India',ID:'Indonesia',
+  IR:'Iran',IQ:'Iraq',IE:'Ireland',IL:'Israel',IT:'Italy',
+  JP:'Japan',KZ:'Kazakhstan',KR:'Korea',LV:'Latvia',LT:'Lithuania',
+  MY:'Malaysia',MX:'Mexico',MD:'Moldova',NL:'Netherlands',NZ:'New Zealand',
+  NG:'Nigeria',NO:'Norway',PK:'Pakistan',PL:'Poland',PT:'Portugal',
+  RO:'Romania',RU:'Russia',SA:'Saudi Arabia',RS:'Serbia',SG:'Singapore',
+  SK:'Slovakia',ZA:'South Africa',ES:'Spain',SE:'Sweden',CH:'Switzerland',
+  TW:'Taiwan',TH:'Thailand',TR:'Turkey',UA:'Ukraine',AE:'UAE',
+  GB:'UK',US:'USA',UZ:'Uzbekistan',VN:'Vietnam',BA:'Bosnia',
+  MK:'N.Macedonia',MA:'Morocco',TN:'Tunisia',LB:'Lebanon',
+  KW:'Kuwait',QA:'Qatar',OM:'Oman',JO:'Jordan',SY:'Syria',
+  LY:'Libya',KH:'Cambodia',LU:'Luxembourg',SI:'Slovenia',MN:'Mongolia',
+  CU:'Cuba',DO:'Dominican Rep.',EC:'Ecuador',PE:'Peru',VE:'Venezuela',
+  GT:'Guatemala',HN:'Honduras',NI:'Nicaragua',CR:'Costa Rica',PA:'Panama',
+  PY:'Paraguay',UY:'Uruguay',BO:'Bolivia',GH:'Ghana',SN:'Senegal',
+  CI:'Ivory Coast',CM:'Cameroon',TZ:'Tanzania',UG:'Uganda',ZM:'Zambia',
+  ZW:'Zimbabwe',MZ:'Mozambique',ET:'Ethiopia',SD:'Sudan',LK:'Sri Lanka',
+  MM:'Myanmar',KP:'North Korea',AF:'Afghanistan',NP:'Nepal',
+};
+
+
+// Globals
+const mapWrap=document.getElementById('map-wrap');
+const baseSvg=d3.select('#base-svg');
+// dotSvg removed - dots are in baseSvg
+const canvas=document.getElementById('arc-canvas');
+const ctx2d=canvas.getContext('2d');
+let proj,pathGen,W,H,currentScale=1,currentTx=0,currentTy=0;
+let feedData=[];
+let feedSort="newest";
+let feedPage=0;        // current page (0-based)
+const FEED_PER_PAGE=20; // entries per page
+let selectedDot=null;
+let selectedEl=null;
+let attackData=[],worldData=null,zoomBeh,mapG,dotG;
+let arcOffset=0,animRAF=null,lastFrameTime=0;
+let animOn=true;
+let linesOn=true;
+let userHasZoomed=false; // tracks manual zoom so mobile safety-fit doesn't override it
+
+// ── ACTIVE FILTERS (declared here so available to all functions) ──
+const activeFilters={country:null,scenario:null,search:''};
+
+// ── MAP TOGGLES ──
+function setToggleBtn(id,on,dotId){
+  const btn=document.getElementById(id);
+  const dot=dotId?document.getElementById(dotId):null;
+  if(btn){
+    btn.classList.toggle('on',on);
+    btn.classList.toggle('off',!on);
+    if(id==='autozoom-toggle'||id==='mob-autozoom-toggle')btn.setAttribute('aria-pressed',on?'true':'false');
+  }
+  if(dot){
+    dot.style.background=on?'var(--ok)':'rgba(90,110,105,0.45)';
+    dot.style.boxShadow=on?'0 0 5px var(--ok)':'none';
+  }
+}
+function loadRocketStylePrefs(){
+  try{
+    const v=localStorage.getItem(ROCKET_STYLE_STORAGE_KEY);
+    if(v&&(typeof ROCKET_STYLE_IDS==='undefined'?['legacy','classic','arc'].includes(v):ROCKET_STYLE_IDS.includes(v))){
+      rocketStyle=v;
+      if(!localStorage.getItem(MAP_SETTINGS_STORAGE_KEY))mapSettings.rocketStyle=v;
+    }
+  }catch(e){}
+}
+function persistRocketStylePrefs(){
+  try{localStorage.setItem(ROCKET_STYLE_STORAGE_KEY,rocketStyle);}catch(e){}
+  mapSettings.rocketStyle=rocketStyle;
+  persistMapSettings();
+}
+function clampNum(v,min,max,fallback){const n=Number(v);return Number.isFinite(n)?Math.min(max,Math.max(min,n)):fallback;}
+function syncSettingsToGlobals(){
+  REFRESH_MS=mapSettings.refreshMs;
+  ROCKET_DURATION_MS=mapSettings.rocketDurationMs;
+  ROCKET_STAGGER_MS=mapSettings.rocketStaggerMs;
+  ROCKET_GLOBAL_GAP_MS=mapSettings.rocketGlobalGapMs??0;
+  MAX_ACTIVE_ROCKETS=mapSettings.maxActiveRockets;
+  MAX_PENDING_ROCKETS=mapSettings.maxPendingRockets;
+  MAX_ROCKET_SPAWN_BATCH=mapSettings.maxSpawnBatch;
+  REPLAY_UI_THROTTLE_MS=mapSettings.replayUiThrottleMs;
+  FLIGHT_LABEL_THROTTLE_MS=mapSettings.flightLabelThrottleMs;
+  ROCKET_TAIL_T=mapSettings.rocketTailClassic??0.13;
+  ROCKET_TAIL_LEGACY_T=mapSettings.rocketTailLegacy??0.06;
+  ROCKET_LANE_SPREAD=mapSettings.rocketLaneSpread??12;
+  REPLAY_PLAY_MS=Math.round((mapSettings.replayDurationMin??3)*60000);
+  if((typeof ROCKET_STYLE_IDS==='undefined'?['legacy','classic','arc']:ROCKET_STYLE_IDS).includes(mapSettings.rocketStyle))rocketStyle=mapSettings.rocketStyle;
+  ROCKET_TAIL_ARC_T=mapSettings.rocketTailArc??0.10;
+}
+function loadMapSettings(){
+  try{
+    const raw=localStorage.getItem(MAP_SETTINGS_STORAGE_KEY);
+    if(raw)mapSettings={...MAP_SETTINGS_DEFAULTS,...JSON.parse(raw)};
+  }catch(e){mapSettings={...MAP_SETTINGS_DEFAULTS};}
+  const modes=['per_attack','per_ip_time','per_ip'];
+  if(!modes.includes(mapSettings.rocketSpawnMode))mapSettings.rocketSpawnMode='per_attack';
+  syncSettingsToGlobals();
+}
+function persistMapSettings(){
+  try{localStorage.setItem(MAP_SETTINGS_STORAGE_KEY,JSON.stringify(mapSettings));}catch(e){}
+}
+function applyCoordOverrides(){
+  if(mapSettings.overrideCoords){
+    const lat=parseFloat(String(mapSettings.serverLat).replace(',','.'));
+    const lon=parseFloat(String(mapSettings.serverLon).replace(',','.'));
+    if(Number.isFinite(lat)&&Number.isFinite(lon)){SERVER_LAT=lat;SERVER_LON=lon;}
+    if(mapSettings.serverName)SERVER_NAME_MAP=String(mapSettings.serverName);
+  }else if(dockerServerCoords.lat!=null&&dockerServerCoords.lon!=null){
+    SERVER_LAT=dockerServerCoords.lat;
+    SERVER_LON=dockerServerCoords.lon;
+    if(dockerServerCoords.name)SERVER_NAME_MAP=dockerServerCoords.name;
+  }
+}
+function restartFetchLoop(){
+  if(fetchIntervalId)clearInterval(fetchIntervalId);
+  fetchIntervalId=setInterval(fetchAndRender,REFRESH_MS);
+}
+function updateSettingsCoordsHint(){
+  const el=document.getElementById('settings-coords-hint');
+  if(!el)return;
+  const l=LANG[currentLang]||LANG.de;
+  const lat=dockerServerCoords.lat!=null?dockerServerCoords.lat:'—';
+  const lon=dockerServerCoords.lon!=null?dockerServerCoords.lon:'—';
+  const tpl=l.settings_coords_hint||'Docker: {lat}, {lon}';
+  el.textContent=tpl.replace('{lat}',lat).replace('{lon}',lon);
+}
+function syncSettingsFormDisabled(){
+  const on=!!document.getElementById('set-override-coords')?.checked;
+  ['set-server-lat','set-server-lon','set-server-name'].forEach(id=>{
+    const el=document.getElementById(id);
+    if(el)el.disabled=!on;
+  });
+}
+function fillSettingsForm(){
+  const s=mapSettings;
+  const set=(id,v)=>{const el=document.getElementById(id);if(el!=null)el.value=v;};
+  set('set-refresh-sec',Math.round(s.refreshMs/1000));
+  set('set-max-active',s.maxActiveRockets);
+  set('set-max-pending',s.maxPendingRockets);
+  set('set-max-batch',s.maxSpawnBatch);
+  set('set-duration-sec',s.rocketDurationMs/1000);
+  set('set-stagger-ms',s.rocketStaggerMs);
+  set('set-ui-throttle',s.replayUiThrottleMs);
+  set('set-label-throttle',s.flightLabelThrottleMs);
+  set('set-replay-min',s.replayDurationMin??3);
+  const sm=document.getElementById('set-spawn-mode');
+  if(sm)sm.value=s.rocketSpawnMode||'per_attack';
+  set('set-queue-ip',s.maxQueuePerIp??12);
+  const rs=document.getElementById('set-rocket-style');
+  if(rs)rs.value=s.rocketStyle||rocketStyle||'classic';
+  set('set-tail-classic',Math.round((s.rocketTailClassic??0.13)*100));
+  set('set-lane-spread',s.rocketLaneSpread??12);
+  set('set-max-arcs',s.maxConsoleArcs??150);
+  const sl=document.getElementById('set-show-labels');
+  if(sl)sl.checked=s.showFlightLabels!==false;
+  set('set-max-labels',s.maxFlightLabels??8);
+  const oc=document.getElementById('set-override-coords');
+  if(oc)oc.checked=!!s.overrideCoords;
+  set('set-server-lat',s.serverLat!==''?s.serverLat:SERVER_LAT);
+  set('set-server-lon',s.serverLon!==''?s.serverLon:SERVER_LON);
+  set('set-server-name',s.serverName||SERVER_NAME_MAP);
+  set('set-city-zoom-min',s.cityZoomMin??2);
+  set('set-city-zoom-max',s.cityZoomMax??25);
+  syncSettingsFormDisabled();
+  updateSettingsCoordsHint();
+  updateSpawnModeHint();
+}
+function readSettingsForm(){
+  const set=(id)=>document.getElementById(id);
+  const refreshSec=clampNum(set('set-refresh-sec')?.value,5,120,30);
+  return{
+    refreshMs:refreshSec*1000,
+    maxActiveRockets:clampNum(set('set-max-active')?.value,5,99999,28),
+    maxPendingRockets:clampNum(set('set-max-pending')?.value,10,99999,64),
+    maxSpawnBatch:clampNum(set('set-max-batch')?.value,3,99999,14),
+    rocketDurationMs:clampNum(set('set-duration-sec')?.value,1,20,4.5)*1000,
+    rocketStaggerMs:clampNum(set('set-stagger-ms')?.value,50,5000,420),
+    replayUiThrottleMs:clampNum(set('set-ui-throttle')?.value,80,1000,220),
+    flightLabelThrottleMs:clampNum(set('set-label-throttle')?.value,50,500,150),
+    replayDurationMin:clampNum(set('set-replay-min')?.value,1,30,3),
+    rocketSpawnMode:['per_attack','per_ip_time','per_ip'].includes(set('set-spawn-mode')?.value)?set('set-spawn-mode').value:'per_attack',
+    maxQueuePerIp:clampNum(set('set-queue-ip')?.value,1,50,12),
+    rocketStyle:(typeof ROCKET_STYLE_IDS==='undefined'?['classic','legacy','arc']:ROCKET_STYLE_IDS).includes(set('set-rocket-style')?.value)?set('set-rocket-style').value:'hp64',
+    rocketTailClassic:clampNum(set('set-tail-classic')?.value,4,25,13)/100,
+    rocketTailLegacy:mapSettings.rocketTailLegacy??0.06,
+    rocketLaneSpread:clampNum(set('set-lane-spread')?.value,0,30,12),
+    showFlightLabels:!!set('set-show-labels')?.checked,
+    maxConsoleArcs:clampNum(set('set-max-arcs')?.value,10,500,150),
+    maxFlightLabels:clampNum(set('set-max-labels')?.value,0,30,8),
+    overrideCoords:!!set('set-override-coords')?.checked,
+    serverLat:String(set('set-server-lat')?.value||'').trim(),
+    serverLon:String(set('set-server-lon')?.value||'').trim(),
+    serverName:String(set('set-server-name')?.value||'').trim(),
+    cityZoomMin:clampNum(set('set-city-zoom-min')?.value,1,25,2),
+    cityZoomMax:clampNum(set('set-city-zoom-max')?.value,1,25,25),
+  };
+}
+function openSettingsModal(){
+  fillSettingsForm();
+  const m=document.getElementById('settings-modal');
+  if(!m)return;
+  m.classList.remove('hidden');
+  m.setAttribute('aria-hidden','false');
+  document.getElementById('set-refresh-sec')?.focus();
+  if(typeof startRocketPreview==='function')startRocketPreview();
+}
+function closeSettingsModal(){
+  const m=document.getElementById('settings-modal');
+  if(!m)return;
+  m.classList.add('hidden');
+  m.setAttribute('aria-hidden','true');
+  if(typeof stopRocketPreview==='function')stopRocketPreview();
+}
+function saveSettingsFromForm(){
+  mapSettings=readSettingsForm();
+  rocketStyle=mapSettings.rocketStyle||'hp64';
+  persistMapSettings();
+  persistRocketStylePrefs();
+  syncSettingsToGlobals();
+  syncRocketStyleUI();
+  applyCoordOverrides();
+  restartFetchLoop();
+  if(dotG){
+    drawServerDots();
+    renderDots();
+    drawCountryLabels();
+    updateCityLabelScale();
+    if(!userHasZoomed)scheduleHomeFit();
+  }
+  if(animOn&&linesOn)drawCrowdSecRockets(performance.now());
+  closeSettingsModal();
+}
+function resetMapSettings(){
+  mapSettings={...MAP_SETTINGS_DEFAULTS};
+  rocketStyle=mapSettings.rocketStyle;
+  persistMapSettings();
+  persistRocketStylePrefs();
+  syncSettingsToGlobals();
+  syncRocketStyleUI();
+  applyCoordOverrides();
+  restartFetchLoop();
+  fillSettingsForm();
+  if(dotG){drawServerDots();renderDots();drawCountryLabels();}
+}
+function syncSettingsModalLang(){
+  const l=LANG[currentLang]||LANG.de;
+  const set=(id,key)=>{const el=document.getElementById(id);if(el)el.textContent=l[key]||'';};
+  set('settings-title','settings_title');
+  set('settings-sec-perf','settings_sec_perf');
+  set('settings-sec-anim','settings_sec_anim');
+  set('settings-sec-map','settings_sec_map');
+  set('settings-sec-rockets','settings_sec_rockets');
+  set('set-lbl-preset','set_preset');
+  set('set-lbl-spawn-mode','set_spawn_mode');
+  set('set-lbl-queue-ip','set_queue_ip');
+  set('set-lbl-rocket-style','set_rocket_style_sel');
+  set('set-lbl-tail','set_tail');
+  set('set-lbl-lane','set_lane');
+  set('set-lbl-max-arcs','set_max_arcs');
+  set('set-lbl-show-labels','set_show_labels');
+  set('set-lbl-max-labels','set_max_labels');
+  set('set-lbl-replay-min','set_replay_min');
+  const sm=document.getElementById('set-spawn-mode');
+  if(sm&&l.spawn_mode_attack){
+    sm.options[0].text=l.spawn_mode_attack;
+    sm.options[1].text=l.spawn_mode_ip_time;
+    sm.options[2].text=l.spawn_mode_ip;
+  }
+  const rs=document.getElementById('set-rocket-style');
+  if(rs&&l.rocket_style_new){
+    // nach Wert, nicht nach Position — der Katalog (rocket-styles.js) stellt andere Stile davor
+    const opt=v=>[...rs.options].find(o=>o.value===v);
+    if(opt('classic'))opt('classic').text=l.rocket_style_new;
+    if(opt('arc'))opt('arc').text=l.rocket_style_arc||'Klassisch';
+    if(opt('legacy'))opt('legacy').text=l.rocket_style_legacy||'Minimal';
+  }
+  updateSpawnModeHint();
+  set('set-lbl-refresh','set_refresh');
+  set('set-lbl-max-active','set_max_active');
+  set('set-lbl-max-pending','set_max_pending');
+  set('set-lbl-max-batch','set_max_batch');
+  set('set-lbl-duration','set_duration');
+  set('set-lbl-stagger','set_stagger');
+  set('set-lbl-ui-throttle','set_ui_throttle');
+  set('set-lbl-label-throttle','set_label_throttle');
+  set('set-lbl-override','set_override');
+  set('set-lbl-lat','set_lat');
+  set('set-lbl-lon','set_lon');
+  set('set-lbl-name','set_name');
+  set('settings-reset-btn','settings_reset');
+  set('settings-cancel-btn','settings_cancel');
+  set('settings-save-btn','settings_save');
+  const nav=document.querySelectorAll('.settings-nav button');
+  if(nav[0])nav[0].textContent=l.settings_nav_perf||'Leistung';
+  if(nav[1])nav[1].textContent=l.settings_nav_anim||'Animation';
+  if(nav[2])nav[2].textContent=l.settings_nav_rockets||'Raketen';
+  if(nav[3])nav[3].textContent=l.settings_nav_map||'Karte';
+  const hint=document.getElementById('settings-preset-hint');
+  if(hint)hint.textContent=l.settings_preset_hint||hint.textContent;
+  const openLbl=document.getElementById('settings-open-lbl');
+  if(openLbl)openLbl.textContent=l.settings_btn||'EINST.';
+  const mobBtn=document.getElementById('settings-open-btn-mob');
+  if(mobBtn)mobBtn.title=l.settings_title||'';
+  const deskBtn=document.getElementById('settings-open-btn');
+  if(deskBtn)deskBtn.title=l.settings_title||'';
+  updateSettingsCoordsHint();
+  updateSettingsHelpForField('default');
+}
+function ensureAutoZoomOff(){
+  autoZoomOn=false;
+  setToggleBtn('autozoom-toggle',false,'autozoom-dot');
+  setToggleBtn('mob-autozoom-toggle',false,'mob-autozoom-dot');
+  const l=LANG[currentLang]||LANG.de;
+  const lbl=document.getElementById('autozoom-label');
+  const mobLbl=document.getElementById('mob-autozoom-label');
+  if(lbl)lbl.textContent=l.autozoom_off;
+  if(mobLbl)mobLbl.textContent=l.autozoom_off;
+}
+function syncMapToggleStates(){
+  setToggleBtn('anim-toggle',animOn,'anim-dot');
+  setToggleBtn('lines-toggle',linesOn,'lines-dot');
+  setToggleBtn('autozoom-toggle',autoZoomOn,'autozoom-dot');
+  setToggleBtn('mob-anim-toggle',animOn,'mob-anim-dot');
+  setToggleBtn('mob-lines-toggle',linesOn,'mob-lines-dot');
+  setToggleBtn('mob-autozoom-toggle',autoZoomOn,'mob-autozoom-dot');
+  const l=LANG[currentLang]||LANG.de;
+  const animLbl=document.getElementById('anim-label');
+  if(animLbl)animLbl.textContent=animOn?l.anim_on:l.anim_off;
+  const linesLbl=document.getElementById('lines-label');
+  if(linesLbl)linesLbl.textContent=linesOn?l.lines_on:l.lines_off;
+  const mobLinesLbl=document.getElementById('mob-lines-label');
+  if(mobLinesLbl)mobLinesLbl.textContent=linesOn?l.lines_on:l.lines_off;
+  const mobAnimLbl=document.getElementById('mob-anim-label');
+  if(mobAnimLbl)mobAnimLbl.textContent=animOn?l.anim_on:l.anim_off;
+  const azLbl=document.getElementById('autozoom-label');
+  if(azLbl)azLbl.textContent=autoZoomOn?l.autozoom_on:l.autozoom_off;
+  const mobAzLbl=document.getElementById('mob-autozoom-label');
+  if(mobAzLbl)mobAzLbl.textContent=autoZoomOn?l.autozoom_on:l.autozoom_off;
+  syncRocketStyleUI();
+}
+function toggleAutoZoom(){
+  autoZoomOn=!autoZoomOn;
+  setToggleBtn('autozoom-toggle',autoZoomOn,'autozoom-dot');
+  setToggleBtn('mob-autozoom-toggle',autoZoomOn,'mob-autozoom-dot');
+  const lbl=document.getElementById('autozoom-label');
+  const mobLbl=document.getElementById('mob-autozoom-label');
+  const txt=autoZoomOn?t('autozoom_on'):t('autozoom_off');
+  if(lbl)lbl.textContent=txt;
+  if(mobLbl)mobLbl.textContent=txt;
+}
+function toggleLines(){
+  linesOn=!linesOn;
+  const lbl=document.getElementById('lines-label');
+  const mobLbl=document.getElementById('mob-lines-label');
+  setToggleBtn('lines-toggle',linesOn,'lines-dot');
+  setToggleBtn('mob-lines-toggle',linesOn,'mob-lines-dot');
+  if(lbl)lbl.textContent=linesOn?(t('lines_on')||'ANGRIFFE'):(t('lines_off')||'ANGRIFFE');
+  if(mobLbl)mobLbl.textContent=linesOn?(t('lines_on')||'ANGRIFFE'):(t('lines_off')||'ANGRIFFE');
+  if(linesOn)refreshMapFromData();
+  else{resetRockets();if(animRAF){cancelAnimationFrame(animRAF);animRAF=null;}clearArcCanvas();clearFlightLabels();if(animOn)refreshMapFromData();else updateCountryFills();}
+}
+
+// ── ANIMATION TOGGLE ──
+function toggleAnim(){
+  animOn=!animOn;
+  if(!animOn){resetRockets();clearArcCanvas();clearFlightLabels();if(animRAF){cancelAnimationFrame(animRAF);animRAF=null;}}
+  const lbl=document.getElementById('anim-label');
+  const mobLbl=document.getElementById('mob-anim-label');
+  setToggleBtn('anim-toggle',animOn,'anim-dot');
+  setToggleBtn('mob-anim-toggle',animOn,'mob-anim-dot');
+  const animTxt=animOn?(t('anim_on')||'ANIMATION'):(t('anim_off')||'ANIMATION');
+  if(lbl)lbl.textContent=animTxt;
+  if(mobLbl)mobLbl.textContent=animTxt;
+  if(animOn){
+    if(liveMode)startAnimLoop();
+    else{
+      replayCursor=replayWinStart;
+      lastReplaySpawnTs=replayWinStart;
+      resetRockets();
+      spawnedRocketKeys.clear();
+      replayPlaying=true;
+      updateReplayControlsUI();
+      startReplayLoop();
+    }
+  }else{
+    replayPlaying=false;updateReplayControlsUI();
+    refreshMapFromData();
+  }
+  drawCountryLabels();
+}
+function startMapOnLoad(){
+  syncMapToggleStates();
+  if(liveMode)feedData.forEach(e=>spawnedRocketKeys.add(eventRocketKey(e)));
+  if(!userHasZoomed)applyInitialMapView();
+  if(animOn){
+    if(liveMode)startAnimLoop();
+    else if(allEvents.length){replayPlaying=true;updateReplayControlsUI();startReplayLoop();}
+  }
+}
+
+// ── SETUP ──
+function syncZoom(src,targets){
+  src.on('zoom.sync',function(event){
+    targets.forEach(t=>t.call(zoomBeh.transform,event.transform));
+  });
+}
+
+let fitTransform = d3.zoomIdentity;
+let homeTransform = d3.zoomIdentity; // Server-Standort — Home-Button + Seitenstart
+
+function loadScript(src){
+  return new Promise((res,rej)=>{
+    if(window.topojson)return res();
+    const s=document.createElement('script');s.src=src;s.onload=res;s.onerror=rej;document.head.appendChild(s);
+  });
+}
+
+function serverCoordsConfigured(){
+  return Number.isFinite(SERVER_LAT)&&Number.isFinite(SERVER_LON)
+    &&!(Math.abs(SERVER_LAT)<0.0001&&Math.abs(SERVER_LON)<0.0001)
+    &&SERVER_LAT>=-90&&SERVER_LAT<=90&&SERVER_LON>=-180&&SERVER_LON<=180;
+}
+async function loadServerConfig(){
+  try{
+    const base=EXPORTER_URL.replace(/\/metrics\/?$/,'').replace(/\/$/,'');
+    const r=await fetch(`${base||''}/config`,{cache:'no-store'});
+    if(!r.ok)return;
+    const c=await r.json();
+    const lat=parseFloat(c.server_lat);
+    const lon=parseFloat(c.server_lon);
+    if(Number.isFinite(lat)&&Number.isFinite(lon)&&!(lat===0&&lon===0)){
+      dockerServerCoords={lat,lon,name:c.server_name?String(c.server_name):''};
+      if(!mapSettings.overrideCoords){
+        SERVER_LAT=lat;
+        SERVER_LON=lon;
+      }
+    }
+    if(c.server_name){
+      dockerServerCoords.name=String(c.server_name);
+      if(!mapSettings.overrideCoords)SERVER_NAME_MAP=dockerServerCoords.name;
+    }
+    applyCoordOverrides();
+    updateSettingsCoordsHint();
+  }catch(e){}
+}
+
+const SERVER_DOT_R=4;
+const SERVER_LABEL_GAP=7;
+
+function drawServerDots(){
+  const [sx,sy]=proj([SERVER_LON,SERVER_LAT]);
+  dotG.selectAll('.srv-dot,.srv-label').remove();
+  const srvCol=getComputedStyle(document.documentElement).getPropertyValue('--server').trim()||'#1db8d4';
+  dotG.append('circle').attr('class','srv-dot').attr('cx',sx).attr('cy',sy)
+    .attr('r',SERVER_DOT_R).attr('fill',srvCol).attr('stroke','rgba(255,255,255,0.85)').attr('stroke-width',1);
+  dotG.append('text').attr('class','srv-label').attr('x',sx+SERVER_LABEL_GAP).attr('y',sy+3)
+    .attr('data-sx',sx).attr('fill',srvCol)
+    .attr('font-family','Share Tech Mono,monospace').attr('font-size','7px').text(SERVER_NAME_MAP||'SERVER');
+  updateServerScale();
+}
+
+function updateCityLabelScale(){
+  if(!dotG)return;
+  const px=cityLabelScreenPx();
+  dotG.selectAll('.city-map-label')
+    .attr('font-size',px?`${labelPxToSvg(px)}px`:'0')
+    .style('display',px?null:'none');
+}
+function updateCountryLabelScale(){
+  if(!mapG)return;
+  const px=countryLabelScreenPx();
+  mapG.selectAll('.country-label')
+    .attr('font-size',px?`${labelPxToSvg(px)}px`:'0')
+    .style('display',px?null:'none')
+    .attr('opacity',px?0.78:0);
+}
+function updateServerScale(){
+  if(!dotG)return;
+  const ik=1/currentScale;
+  dotG.selectAll('.srv-dot').attr('r',SERVER_DOT_R*ik).attr('stroke-width',ik);
+  const [sx]=proj([SERVER_LON,SERVER_LAT]);
+  dotG.selectAll('.srv-label')
+    .attr('font-size',(7*ik)+'px')
+    .attr('x',sx+SERVER_LABEL_GAP*ik)
+    .attr('y',function(){
+      const [,sy]=proj([SERVER_LON,SERVER_LAT]);
+      return sy+3*ik;
+    });
+}
+
+// ── ARC PATHS ──
+let arcPaths=[];
+function buildArcPaths(){
+  arcPaths=[];
+  const [sx,sy]=proj([SERVER_LON,SERVER_LAT]);
+  const data=getDisplayAttackData();
+  data.forEach(d=>{
+    const pt=proj([d.lon,d.lat]);
+    if(!pt)return;
+    const [px,py]=pt;
+    const dx=sx-px,dy=sy-py,dist=Math.sqrt(dx*dx+dy*dy);
+    arcPaths.push({
+      sx:px,sy:py,ex:sx,ey:sy,
+      cpx:(px+sx)/2,cpy:(py+sy)/2-Math.min(dist*0.38,130),
+      col:countColor(d.count||1),
+      phase:Math.random()*10,
+      scenario:d.scenario,
+    });
+  });
+}
+
+// Bögen nur als temporäre Raketen (drawCrowdSecRockets) — keine dauerhaften arcPaths mehr
+
+function getMapPanelInsetLeft(){
+  const wrap=mapWrap;
+  if(!wrap)return 8;
+  const wr=wrap.getBoundingClientRect();
+  let l=8;
+  const left=document.getElementById('map-panels-left');
+  if(left&&left.offsetParent!==null&&getComputedStyle(left).display!=='none'){
+    const r=left.getBoundingClientRect();
+    l=Math.max(l,r.right-wr.left+8);
+  }
+  return l;
+}
+function getMapChromeInsets(){
+  const wrap=mapWrap;
+  if(!wrap)return{l:0,t:40,r:0,b:72};
+  const wr=wrap.getBoundingClientRect();
+  const ins={l:14,t:28,r:14,b:68};
+  ins.l=Math.max(ins.l,getMapPanelInsetLeft());
+  const zc=document.getElementById('zoom-ctrl');
+  if(zc){
+    const r=zc.getBoundingClientRect();
+    ins.l=Math.max(ins.l,r.right-wr.left+10);
+  }
+  const zl=document.getElementById('zoom-level');
+  if(zl){
+    const r=zl.getBoundingClientRect();
+    ins.l=Math.max(ins.l,r.right-wr.left+8);
+  }
+  const consoleBar=document.getElementById('map-console-bar');
+  if(consoleBar&&!isCompactLayout()){
+    const r=consoleBar.getBoundingClientRect();
+    if(r.top<wr.bottom+2)ins.b=Math.max(ins.b,wr.bottom-r.top+6);
+  }
+  const replay=document.getElementById('replay-bar');
+  if(replay){
+    const r=replay.getBoundingClientRect();
+    ins.b=Math.max(ins.b,wr.bottom-r.top+10);
+  }
+  return ins;
+}
+function getHomeViewInsets(){
+  const ins=getMapChromeInsets();
+  const wrap=mapWrap;
+  const title=document.getElementById('map-title-overlay');
+  ins.t=0;
+  if(wrap&&title){
+    const wr=wrap.getBoundingClientRect();
+    const tr=title.getBoundingClientRect();
+    ins.t=Math.max(0,Math.round(tr.bottom-wr.top));
+  }
+  return ins;
+}
+function updateZoomLevel(kOrTransform){
+  const zl=document.getElementById('zoom-level');
+  if(!zl)return;
+  const k=typeof kOrTransform==='number'?kOrTransform:(kOrTransform?.k??currentScale);
+  zl.textContent=`${t('zoom_lbl')} ${k.toFixed(1)}×`;
+}
+function zoomByStep(delta){
+  if(!zoomBeh)return;
+  const zt=d3.zoomTransform(baseSvg.node());
+  const k=Math.max(0.1,Math.min(25,zt.k+delta));
+  baseSvg.transition().duration(180).call(zoomBeh.transform,d3.zoomIdentity.translate(zt.x,zt.y).scale(k))
+    .on('end',()=>updateZoomLevel(d3.zoomTransform(baseSvg.node()).k));
+}
+function loadMapViewPrefs(){
+  try{
+    const raw=localStorage.getItem(MAP_VIEW_STORAGE_KEY);
+    if(raw){
+      const p=JSON.parse(raw);
+      if(typeof p.useSavedOnLoad==='boolean')mapViewPrefs.useSavedOnLoad=p.useSavedOnLoad;
+      if(typeof p.homeK==='number'&&p.homeK>=0.5&&p.homeK<=25)mapViewPrefs.homeK=p.homeK;
+      if(p.savedView&&typeof p.savedView.k==='number')mapViewPrefs.savedView={k:p.savedView.k,x:p.savedView.x,y:p.savedView.y};
+    }
+  }catch(e){}
+  syncZoomPrefsUI();
+}
+function persistMapViewPrefs(){
+  try{localStorage.setItem(MAP_VIEW_STORAGE_KEY,JSON.stringify(mapViewPrefs));}catch(e){}
+  syncZoomPrefsUI();
+}
+function syncZoomPrefsUI(){
+  const useEl=document.getElementById('zoom-prefs-use-saved');
+  const homeEl=document.getElementById('zoom-prefs-home-k');
+  const homeVal=document.getElementById('zoom-prefs-home-val');
+  const status=document.getElementById('zoom-prefs-status');
+  const {defaultK}=getHomeFitParams();
+  const hk=mapViewPrefs.homeK??defaultK;
+  if(useEl)useEl.checked=!!mapViewPrefs.useSavedOnLoad;
+  if(homeEl){homeEl.value=String(hk);homeEl.title=t('zoom_prefs_home');}
+  if(homeVal)homeVal.textContent=hk.toFixed(1)+'×';
+  if(status){
+    if(isCompactLayout()&&mapViewPrefs.savedView)status.textContent=t('zoom_prefs_saved_desktop_only');
+    else if(mapViewPrefs.savedView)status.textContent=t('zoom_prefs_saved',mapViewPrefs.savedView.k);
+    else status.textContent=t('zoom_prefs_none');
+  }
+}
+function toggleZoomPrefsPanel(){
+  const panel=document.getElementById('zoom-prefs-panel');
+  if(!panel)return;
+  const open=!panel.classList.contains('open');
+  panel.classList.toggle('open',open);
+  panel.setAttribute('aria-hidden',open?'false':'true');
+}
+function saveCurrentMapViewAsStart(){
+  if(!baseSvg||!zoomBeh)return;
+  const tr=d3.zoomTransform(baseSvg.node());
+  mapViewPrefs.savedView={k:tr.k,x:tr.x,y:tr.y};
+  mapViewPrefs.useSavedOnLoad=true;
+  persistMapViewPrefs();
+  const status=document.getElementById('zoom-prefs-status');
+  if(status)status.textContent=t('zoom_prefs_ok');
+}
+function resetMapViewPrefs(){
+  mapViewPrefs={useSavedOnLoad:false,homeK:null,savedView:null};
+  try{localStorage.removeItem(MAP_VIEW_STORAGE_KEY);}catch(e){}
+  syncZoomPrefsUI();
+}
+function applySavedMapView(opts={}){
+  if(isCompactLayout())return false;
+  if(!mapViewPrefs.useSavedOnLoad||!mapViewPrefs.savedView||!zoomBeh||!baseSvg||!mapG||!dotG)return false;
+  const {k,x,y}=mapViewPrefs.savedView;
+  const t=d3.zoomIdentity.translate(x,y).scale(Math.max(0.1,Math.min(25,k)));
+  fitTransform=t;
+  currentScale=t.k;currentTx=t.x;currentTy=t.y;
+  userHasZoomed=true;
+  const dur=opts.duration!==undefined?opts.duration:0;
+  if(dur>0)baseSvg.transition().duration(dur).call(zoomBeh.transform,t);
+  else{
+    baseSvg.call(zoomBeh.transform,t);
+    mapG.attr('transform',t);
+    dotG.attr('transform',t);
+  }
+  updateZoomLevel(t.k);
+  drawCountryLabels();
+  renderDots();
+  if(animOn&&linesOn)drawCrowdSecRockets();
+  return true;
+}
+function applyInitialMapView(){
+  if(!isCompactLayout()&&applySavedMapView({duration:0}))return true;
+  fitMapToServerHome({duration:0,resetUser:false});
+  return false;
+}
+// Home: Weltübersicht mit Server im sichtbaren Bereich (wie CrowdSec Console / Bild 2)
+function fitMapToServerHome(opts={}){
+  if(!zoomBeh||!proj)return;
+  setupProj();
+  const srv=proj([SERVER_LON,SERVER_LAT]);
+  if(!srv)return;
+  const[sx,sy]=srv;
+  const {xFrac,yFrac,tyNudge,defaultK}=getHomeFitParams();
+  const k=opts.k??mapViewPrefs.homeK??defaultK;
+  const ins=getHomeViewInsets();
+  const panelL=getMapPanelInsetLeft();
+  const visW=Math.max(80,W-panelL-ins.r);
+  const visH=Math.max(80,H-ins.t-ins.b);
+  const cx=panelL+visW*xFrac;
+  const cy=ins.t+visH*yFrac;
+  const tx=cx-sx*k;
+  const ty=cy-sy*k-tyNudge;
+  homeTransform=d3.zoomIdentity.translate(tx,ty).scale(k);
+  fitTransform=homeTransform;
+  currentScale=k;currentTx=tx;currentTy=ty;
+  const dur=opts.duration!==undefined?opts.duration:650;
+  if(dur>0){
+    baseSvg.transition().duration(dur).ease(d3.easeCubicInOut).call(zoomBeh.transform,homeTransform);
+  }else{
+    baseSvg.call(zoomBeh.transform,homeTransform);
+    mapG.attr('transform',homeTransform);
+    dotG.attr('transform',homeTransform);
+  }
+  updateZoomLevel(k);
+  if(opts.resetUser!==false)userHasZoomed=false;
+}
+function scheduleHomeFit(){
+  const run=()=>{if(!userHasZoomed)applyInitialMapView();};
+  requestAnimationFrame(()=>requestAnimationFrame(run));
+}
+
+// Optional: alle Angriffspunkte einrahmen (nicht Standard-Start)
+function fitMapToPoints(){
+  if(!attackData.length)return;
+  const pts=attackData.map(d=>proj([d.lon,d.lat])).filter(Boolean);
+  if(!pts.length)return;
+  const srv=proj([SERVER_LON,SERVER_LAT]);
+  if(srv)pts.push(srv);
+  const xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]);
+  const x0=Math.min(...xs),x1=Math.max(...xs);
+  const y0=Math.min(...ys),y1=Math.max(...ys);
+  const pad=window.innerWidth<=680?30:80; // less padding on mobile
+  const rangeX=x1-x0||1,rangeY=y1-y0||1;
+  const scaleX=(W-pad*2)/rangeX;
+  const scaleY=(H-pad*2)/rangeY;
+  let k=Math.max(0.1,Math.min(scaleX,scaleY,8));
+  k=Math.max(FIT_MIN_SCALE,Math.min(k*FIT_ZOOM_BOOST,8));
+  if(window.innerWidth<=680){
+    const minFill=Math.max(W/650,H/350);
+    k=Math.max(k,minFill);
+  }
+  const cx=(x0+x1)/2,cy=(y0+y1)/2;
+  const tx=W/2-cx*k,ty=H/2-cy*k;
+  fitTransform=d3.zoomIdentity.translate(tx,ty).scale(k);
+  baseSvg.transition().duration(800).ease(d3.easeCubicInOut)
+    .call(zoomBeh.transform,fitTransform);
+}
+
+function renderDots(){
+  dotG.selectAll('.adot,.cluster-dot,.city-map-label').remove();
+  const ik=1/currentScale;
+  const data=getDisplayAttackData();
+
+  // Cluster nur bei Animation an + weit rausgezoomt; sonst Städte-Punkte sichtbar
+  const useCluster=animOn&&currentScale<=1.5;
+
+  const dots=useCluster ? getClusteredDots(data) : data.map(d=>{
+    const pt=proj([d.lon,d.lat]);
+    return pt?{...d,_px:pt[0],_py:pt[1],_cluster:1}:null;
+  }).filter(Boolean);
+
+  const _renderedCityLabels = new Set();
+  dots.forEach(d=>{
+    const px=d._px, py=d._py;
+    if(px==null||py==null)return;
+    const col=scenarioColor(d.scenario);
+    const isCluster=useCluster&&(d._cluster||1)>1;
+
+    if(isCluster){
+      const sr=Math.min(4+Math.log(d.count+1)*0.6,8);
+      dotG.append('circle').attr('class','cluster-dot')
+        .attr('cx',px).attr('cy',py)
+        .attr('r',sr*ik).attr('data-sr',sr)
+        .attr('fill',col)
+        .attr('stroke',col).attr('stroke-width',1.1*ik).attr('opacity',0.95)
+        .on('click',function(ev){ev.stopPropagation();selectDot(ev,this,d);})
+        .on('mouseover',(ev)=>showTip(ev,d)).on('mouseout',hideTip);
+      // Tiny count number inside
+      const fs=sr*0.75*ik;
+      dotG.append('text').attr('class','cluster-dot')
+        .attr('x',px).attr('y',py+fs*0.38)
+        .attr('text-anchor','middle')
+        .attr('fill','rgba(0,0,0,0.9)')
+        .attr('font-size',`${fs}px`)
+        .attr('font-family','Orbitron,monospace')
+        .attr('font-weight','900')
+        .attr('pointer-events','none')
+        .text(d._cluster);
+    } else {
+      const sr=Math.min(3+Math.log(d.count+1)*0.7,7);
+      dotG.append('circle').attr('class','adot')
+        .attr('cx',px).attr('cy',py).attr('r',sr*ik).attr('data-sr',sr)
+        .attr('fill',col).attr('stroke',col).attr('stroke-width',1.2*ik).attr('opacity',0.95)
+        .on('click',function(ev){ev.stopPropagation();selectDot(ev,this,d);})
+        .on('mouseover',(ev)=>showTip(ev,d)).on('mouseout',hideTip);
+      {
+        const cityPx=cityLabelScreenPx();
+        if(cityPx&&d.city&&!_renderedCityLabels.has(d.city)){
+          _renderedCityLabels.add(d.city);
+          dotG.append('text').attr('class','city-map-label')
+            .attr('x',px+(sr+2)*ik).attr('y',py+3*ik)
+            .attr('fill',col)
+            .attr('font-size',`${labelPxToSvg(cityPx)}px`)
+            .attr('font-family','Share Tech Mono,monospace')
+            .attr('pointer-events','none')
+            .text(translateCity(d.city));
+        }
+      }
+    }
+  });
+  drawServerDots();
+  drawCountryLabels();
+  updateCountryFills();
+  if(!animOn||!linesOn)clearArcCanvas();
+  if(selectedDot){dotG.selectAll('.sel-ring').remove();}
+  if(typeof renderOriginsOverlay==='function')renderOriginsOverlay();
+}
+
+function countColor(n){if(n>=20)return'#f85149';if(n>=10)return'#ff6a3d';if(n>=5)return'#e3b341';return'#3fb950';}
+
+// ── WHITELIST STATUS BADGE ──
+function loadShowOwnIpPrefs(){
+  try{
+    const raw=localStorage.getItem(SHOW_OWN_IP_STORAGE_KEY);
+    if(raw===null)return;
+    showOwnIp=raw!=='0'&&raw!=='false';
+  }catch(e){}
+  syncWlIpToggleUI();
+}
+function persistShowOwnIpPrefs(){
+  try{localStorage.setItem(SHOW_OWN_IP_STORAGE_KEY,showOwnIp?'1':'0');}catch(e){}
+}
+function displayOwnIp(ip){
+  if(showOwnIp)return ip||'—';
+  return '••••••••';
+}
+function syncWlIpToggleUI(){
+  document.querySelectorAll('.wl-ip-toggle').forEach(btn=>{
+    btn.classList.toggle('on',showOwnIp);
+    btn.setAttribute('aria-pressed',showOwnIp?'true':'false');
+    btn.title=t('show_own_ip_title');
+  });
+  document.querySelectorAll('.wl-ip-toggle-lbl').forEach(el=>{
+    el.textContent=showOwnIp?t('show_own_ip_on'):t('show_own_ip_off');
+  });
+}
+function toggleShowOwnIp(){
+  showOwnIp=!showOwnIp;
+  persistShowOwnIpPrefs();
+  syncWlIpToggleUI();
+  if(lastWhitelistData)renderWhitelistBadge(lastWhitelistData);
+  else fetchWhitelistStatus();
+}
+function setupWlIpToggle(){
+  document.querySelectorAll('.wl-ip-toggle').forEach(btn=>{
+    btn.addEventListener('click',toggleShowOwnIp);
+  });
+}
+function renderWhitelistBadge(d){
+  const dot=document.getElementById('wl-dot');
+  const txt=document.getElementById('wl-text');
+  const mobDot=document.getElementById('mob-wl-dot');
+  const mobTxt=document.getElementById('mob-wl-text');
+  if(!dot||!txt)return;
+  if(!d){
+    dot.style.background='rgba(160,255,216,0.15)';
+    txt.style.color='rgba(160,255,216,0.25)';
+    txt.textContent=t('wl_na');
+    txt.title='';
+    if(mobDot)mobDot.style.background='rgba(160,255,216,0.15)';
+    if(mobTxt){mobTxt.style.color='rgba(160,255,216,0.25)';mobTxt.textContent='🛡️ n/a';}
+    return;
+  }
+  const ip=d.ip||'';
+  const status=d.status||'unbekannt';
+  const check=d.last_check||'';
+  const changed=d.last_change||'';
+  const disp=displayOwnIp(ip);
+  let color,label,mobLabel;
+  if(!showOwnIp&&!ip){
+    color='rgba(160,255,216,0.3)';label=t('wl_ip_hidden');mobLabel=label;
+  }else if(status==='ok'){
+    color='var(--ok)';label=`🛡️ ${disp} ✓`;mobLabel=`🛡️ ${disp}`;
+  }else if(status==='aktualisiert'){
+    color='var(--accent)';
+    label=showOwnIp?t('wl_updated',ip):`🔄 ${disp} ${currentLang==='de'?'aktualisiert':'updated'}`;
+    mobLabel=`🛡️ ${disp}`;
+  }else if(status==='fehler'){
+    color='var(--danger)';label=t('wl_err');mobLabel='🛡️ !';
+  }else{
+    color='rgba(160,255,216,0.3)';label=`🛡️ ${disp}`;mobLabel=`🛡️ ${disp}`;
+  }
+  dot.style.background=color;
+  dot.style.boxShadow=status==='fehler'?`0 0 5px ${color}`:'none';
+  txt.style.color=color;
+  txt.textContent=label;
+  txt.title=showOwnIp?t('wl_check',check,changed):t('show_own_ip_title');
+  if(mobDot){mobDot.style.background=color;mobDot.style.boxShadow=status==='fehler'?`0 0 4px ${color}`:'none';}
+  if(mobTxt){mobTxt.style.color=color;mobTxt.textContent=mobLabel;mobTxt.title=txt.title;}
+}
+async function fetchWhitelistStatus(){
+  try{
+    const base=EXPORTER_URL.replace(/\/metrics.*$/,'');
+    const res=await fetch(base+'/whitelist-status',{cache:'no-store'});
+    if(!res.ok)throw new Error('HTTP '+res.status);
+    lastWhitelistData=await res.json();
+    renderWhitelistBadge(lastWhitelistData);
+  }catch(e){
+    lastWhitelistData=null;
+    renderWhitelistBadge(null);
+  }
+}
+
+// ── CONTEXT MENU ──
+let ctxCurrentIP='';
+
+function showCtx(ev,d){
+  const m=document.getElementById('ctx-menu');
+  ctxCurrentIP=d.ip||'';
+  const cityStr=d.city&&d.city!=='-'?` · 📍${translateCity(d.city)}`:'';
+  document.getElementById('ctx-title').textContent=`${FLAG[d.country]||'🌐'} ${d.ip}${cityStr}`;
+  document.getElementById('c-cti').href=`https://app.crowdsec.net/cti/${d.ip}`;
+  document.getElementById('c-shodan').href=`https://www.shodan.io/host/${d.ip}`;
+  document.getElementById('c-censys').href=`https://search.censys.io/hosts/${d.ip}`;
+  const lookup=d.iprange&&d.iprange!=='-'&&d.iprange?d.iprange:d.ip;
+  document.getElementById('c-ripe').href=`https://apps.db.ripe.net/db-web-ui/query?bflag=true&dflag=false&rflag=false&source=GRS&searchtext=${lookup}`;
+  document.getElementById('c-ripes').href=`https://stat.ripe.net/${lookup}`;
+  document.getElementById('c-crim').href=`https://www.criminalip.io/asset/report/${d.ip}`;
+  // First show offscreen to measure height
+  m.style.visibility='hidden';
+  m.style.display='block';
+  const mw=m.offsetWidth||165;
+  const mh=m.offsetHeight||260;
+  const vw=window.innerWidth;
+  const vh=window.innerHeight;
+  let x=ev.clientX+10;
+  let y=ev.clientY-10;
+  if(x+mw>vw-10) x=ev.clientX-mw-10;
+  if(x<10) x=10;
+  if(y+mh>vh-10) y=vh-mh-10;
+  if(y<60) y=60;
+  m.style.left=x+'px';
+  m.style.top=y+'px';
+  m.style.visibility='visible';
+}
+
+async function unbanIPDirect(ip, btn){
+  if(!ip)return;
+  if(!confirm(t('unban_confirm1',ip)))return;
+  await new Promise(r=>setTimeout(r,100));
+  if(!confirm(t('unban_confirm2',ip)))return;
+
+  // Button direkt nutzen
+  const targetBtn = btn || document.querySelector(`.feed-unban-btn[data-ip="${ip}"]`);
+  const feedItem = targetBtn ? targetBtn.closest('.feed-item') : null;
+
+  if(targetBtn){targetBtn.textContent='⏳';targetBtn.disabled=true;}
+
+  try{
+    const base=EXPORTER_URL.replace(/\/metrics.*$/,'');
+    // Autorisierung läuft über die Login-Session (Cookie), kein Token im HTML.
+    const res=await fetch(`${base}/unban`,{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      credentials:'same-origin',
+      body:JSON.stringify({ip}),
+    });
+    if(res.status===401){ location.href='/auth/login'; return; }
+    const data=await res.json();
+    if(data.success){
+      // Grüner Haken anzeigen
+      if(targetBtn){targetBtn.textContent='✅';targetBtn.style.color='var(--ok)';}
+      // Nach 1.5s den Feed-Eintrag sanft ausblenden und entfernen
+      setTimeout(()=>{
+        if(feedItem){
+          feedItem.style.transition='opacity 0.5s';
+          feedItem.style.opacity='0';
+          setTimeout(()=>{
+            feedItem.remove();
+            // feedData aktualisieren
+            feedData=feedData.filter(d=>!(d.ip===ip));
+            localUnbanned.add(ip);
+          },500);
+        }
+      },1500);
+    } else {
+      if(targetBtn){targetBtn.textContent='❌';targetBtn.style.color='var(--danger)';targetBtn.disabled=false;}
+      alert(`${t('error_prefix')}${data.message||t('unban_fail')}`);
+    }
+  }catch(e){
+    if(targetBtn){targetBtn.textContent='❌';targetBtn.style.color='var(--danger)';targetBtn.disabled=false;}
+    alert(t('unban_conn'));
+  }
+}
+
+async function unbanIP(){
+  if(ctxCurrentIP) await unbanIPDirect(ctxCurrentIP);
+}
+function closeCtxOnce(e){
+  const m=document.getElementById('ctx-menu');
+  const t=document.getElementById('tip');
+  if(m.style.display==='block'&&!m.contains(e.target))m.style.display='none';
+  if(tipPinned&&t.style.display==='block'&&!t.contains(e.target))closeTip();
+}
+// ctx-menu close button
+
+document.getElementById('ctx-close').onclick=()=>{document.getElementById('ctx-menu').style.display='none';};
+document.addEventListener('click', closeCtxOnce, true);
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){
+    document.getElementById('ctx-menu').style.display='none';
+    closeTip();
+  }
+});
+// Click on map background = clear selection
+document.getElementById('base-svg').addEventListener('click',()=>{
+  clearSelection();
+});
+
+const tipEl=document.getElementById('tip');
+const tipCloseBtn=document.getElementById('tip-close');
+let tipPinned=false;
+function closeTip(){tipPinned=false;tipEl.classList.remove('tip-pinned');tipEl.style.display='none';}
+function tipBodyHTML(d,pinned){
+  const f=FLAG[d.country]||'🌐';
+  const asnStr=d.asnumber?`AS${d.asnumber}`:'';
+  const subnetStr=d.iprange&&d.iprange!=='-'?d.iprange:'';
+  const timeStr=d.time_de||d.time_iso||'';
+  const cityStr=d.city&&d.city!=='-'?translateCity(d.city):'';
+  const foot=pinned?'':`<div style="color:rgba(0,229,200,0.25);font-size:8px;margin-top:5px;border-top:1px solid rgba(0,229,200,0.1);padding-top:4px;letter-spacing:1px;">${t('tip_click')}</div>`;
+  return `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:4px;">
+      <span style="color:#f85149;font-size:12px;">${escTag(d.ip)}</span>
+      <span style="color:rgba(255,34,68,0.5);font-size:10px;">${escTag(d.count||1)}×</span>
+    </div>
+    ${subnetStr?`<div style="color:rgba(160,255,216,0.4);font-size:9px;margin-bottom:3px;">📡 ${escTag(subnetStr)}</div>`:''}
+    <div style="margin-bottom:3px;display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+      <span style="color:#ff6a3d;font-size:10px;">${f} ${escTag(countryDisplayName(d.country))}</span>
+      ${cityStr?`<span style="color:rgba(0,229,200,0.2);">·</span><span style="color:rgba(255,200,100,0.95);font-size:10px;">${escTag(cityStr)}</span>`:''}
+      ${asnStr?`<span style="color:rgba(0,229,200,0.2);">·</span><span style="color:rgba(0,229,200,0.5);font-size:9px;">${escTag(asnStr)}</span>`:''}
+    </div>
+    ${d.asname?`<div style="color:rgba(160,255,216,0.55);font-size:9px;margin-bottom:3px;max-width:200px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escTag(d.asname)}</div>`:''}
+    <div style="color:rgba(160,255,216,0.6);font-size:9px;margin-bottom:${timeStr?'3px':'0'};">⚡ ${escTag(d.scenario)}</div>
+    ${timeStr?`<div style="color:rgba(0,229,200,0.35);font-size:9px;">🕐 ${timeStr}</div>`:''}
+    ${foot}`;
+}
+function positionTip(ev){
+  const tw=tipEl.offsetWidth||220;
+  const th=tipEl.offsetHeight||120;
+  let x=ev.clientX+14,y=ev.clientY-10;
+  if(x+tw>window.innerWidth-10)x=ev.clientX-tw-10;
+  if(y+th>window.innerHeight-10)y=ev.clientY-th-10;
+  if(y<60)y=60;
+  tipEl.style.left=x+'px';
+  tipEl.style.top=y+'px';
+}
+function showTip(ev,d,pinned=false){
+  tipPinned=pinned;
+  tipEl.classList.toggle('tip-pinned',pinned);
+  const body=document.getElementById('tip-content');
+  if(body)body.innerHTML=tipBodyHTML(d,pinned);
+  tipEl.style.display='block';
+  positionTip(ev);
+}
+function hideTip(){if(tipPinned)return;tipEl.style.display='none';}
+if(tipCloseBtn)tipCloseBtn.onclick=e=>{e.stopPropagation();closeTip();};
+
+// ── FEED & LISTS ──
+function feedItemHTML(d){
+  const f=FLAG[d.country]||'🌐';
+  const timeStr=d.time_de||d.time_iso||'—';
+  const asnStr=d.asnumber?`AS${d.asnumber}`:'';
+  const subnetStr=d.iprange&&d.iprange!=='-'?d.iprange:'';
+  const cityStr=d.city&&d.city!=='-'?translateCity(d.city):'';
+  return `<div class="feed-item" style="cursor:default;">
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:6px;">
+      <div class="feed-ip" style="flex:1;">${escTag(d.ip)}</div>
+      <button class="feed-action-btn feed-unban-btn" data-act="unban" data-ip="${escTag(d.ip)}"
+        title="${d.active_ban ? t('unban_active') : t('unban_history')}"
+        style="font-size:16px;">${d.active_ban?'🚫':'📋'}</button>
+      <button class="feed-action-btn feed-lookup-btn" data-act="lookup"
+        data-ip="${escTag(d.ip)}" data-country="${escTag(d.country)}" data-scenario="${escTag(d.scenario)}" data-iprange="${escTag(d.iprange||'')}"
+        title="${t('lookup_title')}">🔍</button>
+      <button class="feed-action-btn feed-map-btn" data-act="map"
+        data-lat="${escTag(d.lat)}" data-lon="${escTag(d.lon)}" data-ip="${escTag(d.ip)}" data-country="${escTag(d.country)}" data-scenario="${escTag(d.scenario)}" data-iprange="${escTag(d.iprange||'')}" data-city="${escTag(d.city||'')}"
+        title="${t('map_title')}">↗</button>
+    </div>
+    <div style="font-size:clamp(7px,0.85vw,9px);color:rgba(160,255,216,0.35);margin-top:1px;">
+      ${subnetStr?`${t('subnet_icon')} ${escTag(subnetStr)}`:''}
+    </div>
+    <div class="feed-meta" style="margin-top:2px;display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+      <span class="feed-country">${f} ${escTag(countryDisplayName(d.country))}</span>
+      ${cityStr?`<span style="color:rgba(0,229,200,0.2);">·</span><span style="color:rgba(255,200,100,0.95);font-size:clamp(8px,0.95vw,10px);font-weight:500;">${escTag(cityStr)}</span>`:''}
+      ${asnStr?`<span style="color:rgba(0,229,200,0.2);">·</span><span style="color:rgba(0,229,200,0.45);font-size:clamp(7px,0.8vw,9px);">${escTag(asnStr)}</span>`:''}
+    </div>
+    <div style="font-size:clamp(7px,0.85vw,9px);color:rgba(160,255,216,0.5);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escTag(d.asname)}">${escTag(d.asname||'')}</div>
+    <div class="feed-scenario" data-act="filter-scenario" data-scenario="${escTag(d.scenario)}" style="margin-top:2px;cursor:pointer;" title="${t('filter_scenario')}">${t('scenario_icon')} ${escTag(d.scenario)}</div>
+    <div style="font-size:clamp(7px,0.8vw,9px);color:rgba(0,229,200,0.32);margin-top:3px;letter-spacing:0.5px;">${t('time_icon')} ${escTag(timeStr)}</div>
+  </div>`;
+}
+function openCtxFeed(ip,country,scenario,count,ev,iprange){ev.stopPropagation();showCtx(ev,{ip,country,scenario,count,iprange});}
+
+// Zentrale Event-Delegation für Feed-Buttons — ersetzt Inline-onclick mit
+// interpolierten Backend-Daten (verhindert HTML-/JS-Injection über Szenario,
+// IP-Range, Stadt etc.). Werte kommen sicher aus data-Attributen.
+document.addEventListener('click',function(ev){
+  const el=ev.target.closest('[data-act]');
+  if(!el)return;
+  const a=el.dataset.act;
+  if(a==='unban'){ev.stopPropagation();unbanIPDirect(el.dataset.ip,el);}
+  else if(a==='lookup'){ev.stopPropagation();openCtxFeed(el.dataset.ip,el.dataset.country,el.dataset.scenario,1,ev,el.dataset.iprange||'');}
+  else if(a==='map'){ev.stopPropagation();jumpToPoint(parseFloat(el.dataset.lat),parseFloat(el.dataset.lon),el.dataset.ip,el.dataset.country,el.dataset.scenario,el.dataset.iprange||'',ev,el.dataset.city||'');}
+  else if(a==='filter-scenario'){ev.stopPropagation();filterByScenario(el.dataset.scenario);}
+  else if(a==='filter-country'){ev.stopPropagation();filterByCountry(el.dataset.country);}
+});
+
+// Konto-/Abmelden-Links nur zeigen, wenn Login aktiv ist (Konto eingerichtet)
+fetch('/auth/status',{cache:'no-store'}).then(r=>r.json()).then(s=>{
+  if(s&&s.setup_done){
+    const a=document.getElementById('account-link'), l=document.getElementById('logout-link');
+    if(a)a.style.display=''; if(l)l.style.display='';
+  }
+}).catch(function(){});
+
+// ── SELECTED DOT ──
+function clearSelection(){
+  if(selectedEl){
+    // Remove highlight ring
+    dotG.selectAll('.sel-ring').remove();
+    selectedEl=null; selectedDot=null;
+  }
+  document.getElementById('ctx-menu').style.display='none';
+  closeTip();
+}
+
+function drawSelectionRing(px,py){
+  dotG.selectAll('.sel-ring').remove();
+  const ik=1/currentScale;
+  // Outer glow ring - stays permanently until deselected
+  dotG.append('circle').attr('class','sel-ring')
+    .attr('cx',px).attr('cy',py)
+    .attr('r',12*ik).attr('fill','none')
+    .attr('stroke','#00e5c8').attr('stroke-width',1.5*ik)
+    .attr('opacity',0.9)
+    .attr('stroke-dasharray',`${3*ik} ${2*ik}`);
+  dotG.append('circle').attr('class','sel-ring')
+    .attr('cx',px).attr('cy',py)
+    .attr('r',18*ik).attr('fill','none')
+    .attr('stroke','#00e5c8').attr('stroke-width',0.5*ik)
+    .attr('opacity',0.4);
+}
+
+function selectDot(ev,el,d){
+  const isSame = selectedEl===el;
+
+  if(isSame){
+    if(tipPinned||document.getElementById('ctx-menu').style.display==='block'){
+      clearSelection();
+    }else{
+      showTip(ev,d,true);
+      showCtx(ev,d);
+    }
+    return;
+  }
+
+  selectedEl=el;
+  selectedDot=d;
+  document.getElementById('ctx-menu').style.display='none';
+  tipPinned=false;
+
+  const px=parseFloat(el.getAttribute('cx'));
+  const py=parseFloat(el.getAttribute('cy'));
+  drawSelectionRing(px,py);
+
+  showTip(ev,d,true);
+  showCtx(ev,d);
+}
+
+// Update selection ring on zoom
+function updateSelectionRing(){
+  if(!selectedEl)return;
+  const px=parseFloat(selectedEl.getAttribute('cx'));
+  const py=parseFloat(selectedEl.getAttribute('cy'));
+  drawSelectionRing(px,py);
+}
+
+function jumpToPoint(lat,lon,ip,country,scenario,iprange,ev,city){
+  ev.stopPropagation();
+  if(!lat&&!lon){return;}
+
+  // Calculate target screen position
+  const pt=proj([lon,lat]);
+  if(!pt){showCtx(ev,{ip,country,scenario,count:1,iprange,city});return;}
+
+  const targetScale=6; // zoom level to jump to
+  const cx=W/2, cy=H/2;
+
+  // Compute new translate so point ends up in center
+  const tx=cx - pt[0]*targetScale;
+  const ty=cy - pt[1]*targetScale;
+  const newTransform=d3.zoomIdentity.translate(tx,ty).scale(targetScale);
+
+  // Animate zoom
+  baseSvg.transition().duration(700).ease(d3.easeCubicInOut)
+    .call(zoomBeh.transform, newTransform);
+
+  // Flash highlight ring after zoom lands
+  setTimeout(()=>{
+    flashPoint(pt[0],pt[1],ip,country,scenario,iprange,city);
+  },750);
+}
+
+function flashPoint(px,py,ip,country,scenario,iprange,city){
+  // Draw a pulsing highlight ring on the dot
+  const g=dotG.append('g').attr('class','flash-ring');
+  const col='#00e5c8';
+
+  // Outer ring that expands and fades
+  const ik=1/currentScale;
+  const ring=g.append('circle')
+    .attr('cx',px).attr('cy',py).attr('r',8*ik)
+    .attr('fill','none')
+    .attr('stroke',col)
+    .attr('stroke-width',2*ik)
+    .attr('opacity',1);
+
+  // Animate: expand + fade out
+  ring.transition().duration(600).ease(d3.easeLinear)
+    .attr('r',28*ik).attr('opacity',0)
+    .on('end',function(){
+      ring.transition().duration(600)
+        .attr('r',8*ik).attr('opacity',1)
+        .on('end',function(){
+          ring.transition().duration(600)
+            .attr('r',28*ik).attr('opacity',0)
+            .on('end',function(){
+              g.remove();
+            });
+        });
+    });
+
+  // Small label popup above the point
+  const ik2=1/currentScale;
+  const popup=dotG.append('g').attr('class','flash-popup');
+  popup.append('rect')
+    .attr('x',px-45*ik2).attr('y',py-32*ik2)
+    .attr('width',90*ik2).attr('height',20*ik2)
+    .attr('rx',3*ik2)
+    .attr('fill','rgba(0,12,30,0.92)')
+    .attr('stroke','rgba(0,229,200,0.4)')
+    .attr('stroke-width',0.8*ik2);
+  popup.append('text')
+    .attr('x',px).attr('y',py-18*ik2)
+    .attr('text-anchor','middle')
+    .attr('fill','#00e5c8')
+    .attr('font-size',`${8*ik2}px`)
+    .attr('font-family','Share Tech Mono,monospace')
+    .text(city&&city!=='-'?`${ip} · ${city}`:ip);
+
+  // Fade popup out after 2.5s
+  setTimeout(()=>{
+    popup.transition().duration(500).attr('opacity',0).on('end',()=>popup.remove());
+  },2500);
+}
+
+function setFeedSort(mode){
+  feedSort=mode;
+  feedPage=0;
+  ['fsort-new','fsort-old','mob-fsort-new','mob-fsort-old'].forEach(id=>{
+    const el=document.getElementById(id);
+    if(!el)return;
+    el.classList.toggle('active',(id.includes('new')&&mode==='newest')||(id.includes('old')&&mode==='oldest'));
+  });
+  renderFeed();
+}
+
+function setFeedPage(p){
+  feedPage=p;
+  renderFeed();
+  // Scroll feed to top
+  const f=document.getElementById('feed');
+  if(f)f.scrollTop=0;
+  const mf=document.getElementById('mob-panel');
+  if(mf)mf.scrollTop=0;
+}
+
+// ── UTILS ──

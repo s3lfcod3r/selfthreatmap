@@ -2,13 +2,13 @@
 set -e
 
 # ============================================================
-# CrowdSec Threat Map — Container Entrypoint v3.2.0
+# CrowdSec Threat Map — Container Entrypoint v3.2.1
 # ============================================================
 
 log() { echo "[$(date '+%F %T')] $*"; }
 
 log "🛡️  CrowdSec Threat Map startet..."
-log "   Version: v3.2.0"
+log "   Version: v3.2.1"
 
 # ── Pflichtprüfungen ──
 if [ -z "$SERVER_LAT" ] || [ "$SERVER_LAT" = "0.0" ]; then
@@ -91,7 +91,7 @@ fi
 
 export LANGUAGE="${LANGUAGE:-de}"
 
-# ── SERVER_NAME absichern (wird per sed in index.html injiziert) ──
+# ── SERVER_NAME absichern (wird per sed in den Dashboard-Code injiziert) ──
 # Nur unkritische Zeichen erlauben, sonst koennte ein Wert wie ';alert(1)//
 # in den JS-Code der Seite gelangen.
 SAFE_SERVER_NAME=$(printf '%s' "$SERVER_NAME" | tr -cd 'A-Za-z0-9 ._-' | cut -c1-40)
@@ -101,20 +101,22 @@ fi
 SERVER_NAME="$SAFE_SERVER_NAME"
 export SERVER_NAME
 
-# ── index.html mit korrekter Exporter-URL patchen ──
+# ── Dashboard-Code (assets/js/main.js) mit Exporter-URL/Position patchen ──
+# (seit v3.2.1 nicht mehr inline in index.html; nginx gibt main.js nur nach Login heraus)
+DASH_JS=/var/www/html/assets/js/main.js
 log "🔧 Dashboard konfigurieren..."
 
 # Relative URL /metrics — nginx proxied intern zu Port 9456
 METRICS_URL="${EXPORTER_URL:-/metrics}"
 
 sed -i "s|http://EURE-UNRAID-IP:9456/metrics|${METRICS_URL}|g" \
-    /var/www/html/index.html 2>/dev/null || true
+    "$DASH_JS" 2>/dev/null || true
 sed -i "s|let SERVER_LAT   = [^;]*;|let SERVER_LAT   = ${SERVER_LAT};|g" \
-    /var/www/html/index.html 2>/dev/null || true
+    "$DASH_JS" 2>/dev/null || true
 sed -i "s|let SERVER_LON   = [^;]*;|let SERVER_LON   = ${SERVER_LON};|g" \
-    /var/www/html/index.html 2>/dev/null || true
+    "$DASH_JS" 2>/dev/null || true
 sed -i "s|let SERVER_NAME_MAP = '[^']*';|let SERVER_NAME_MAP = '${SERVER_NAME}';|g" \
-    /var/www/html/index.html 2>/dev/null || true
+    "$DASH_JS" 2>/dev/null || true
 log "📍 Server-Position: ${SERVER_LAT}, ${SERVER_LON} (${SERVER_NAME})"
 if awk -v lat="$SERVER_LAT" 'BEGIN{exit !(lat+0<-90 || lat+0>90)}' 2>/dev/null; then
     log "⚠️  SERVER_LAT=${SERVER_LAT} ungültig (±90) — oft sind Breiten- und Längengrad vertauscht!"
@@ -130,7 +132,7 @@ if [ "$LANG_VAL" != "de" ] && [ "$LANG_VAL" != "en" ]; then
     LANG_VAL="de"
 fi
 sed -i "s|'LANGUAGE_PLACEHOLDER'|'${LANG_VAL}'|g" \
-    /var/www/html/index.html 2>/dev/null || true
+    "$DASH_JS" 2>/dev/null || true
 log "🌐 Sprache: ${LANG_VAL}"
 
 log "✅ Dashboard konfiguriert (Exporter-URL: ${METRICS_URL})"

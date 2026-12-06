@@ -85,4 +85,4 @@ services:
       # Hinter einem Reverse-Proxy (Nginx Proxy Manager, Zoraxy, Node64 …):
       # IP/Netz des Proxys eintragen, damit die Login-Sperre die echte
       # Besucher-IP sieht. Nur diesen Adressen wird X-Forwarded-For geglaubt.
-      # - TRUSTED_PROXIES=192.168.1.20
+      # - TRUSTED_PROXIES=<PROXY-IP>

@@ -7,7 +7,7 @@
 <link rel="icon" type="image/png" href="/assets/logo/shield.png">
 <title>SelfThreatMap — Ersteinrichtung</title>
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&display=swap');
+  @font-face{font-family:'Share Tech Mono';src:url('/assets/fonts/ShareTechMono.ttf') format('truetype');font-weight:400;font-style:normal;font-display:swap;}
   /* Orbitron LOKAL (Self-Marken-Standard, kein Google-Fonts-Zwang) */
   @font-face{font-family:'Orbitron';src:url('/assets/fonts/Orbitron.ttf') format('truetype');font-weight:400 900;font-style:normal;font-display:swap;}
   :root{
@@ -95,28 +95,6 @@
     <button type="submit" data-i18n="setup_btn">Konto erstellen</button>
     <p class="foot" data-i18n="setup_foot">Die Daten werden lokal auf deinem Server gespeichert.</p>
   </form>
-  <script>
-    window.AUTH_PAGE = 'setup';
-    var q = new URLSearchParams(location.search);
-    var errCode = q.get('err') || '';
-
-    // Fehlermeldung (Server-Code) bei jedem Sprachwechsel neu übersetzen
-    window.onAuthI18n = function () {
-      if (!errCode) return;
-      var m = document.getElementById('msg'); m.className = 'msg err';
-      m.textContent = (errCode === 'pw_mismatch')
-        ? authT('pw_mismatch')
-        : (authT('err_' + errCode) !== 'err_' + errCode ? authT('err_' + errCode) : authT('err_generic'));
-    };
-
-    document.getElementById('f').addEventListener('submit', function (e) {
-      var p = document.getElementById('p').value, p2 = document.getElementById('p2').value;
-      if (p !== p2) {
-        e.preventDefault();
-        var m = document.getElementById('msg'); m.className = 'msg err';
-        m.textContent = (window.authT ? authT('pw_mismatch') : 'Die Passwörter stimmen nicht überein.');
-      }
-    });
-  </script>
+  <script src="/assets/js/auth-setup.js"></script>
 </body>
 </html>

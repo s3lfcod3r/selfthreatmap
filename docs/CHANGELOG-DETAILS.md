@@ -4,6 +4,21 @@ Ausführliche Release-Notes (Deutsch). Kurzfassung zweisprachig: [CHANGELOG.md](
 
 ---
 
+## v3.2.1 — 06.12.2026
+
+### 🔒 Härtung nach Sicherheitsprüfung (N1–N8)
+- **Sitzungen (N1)**: Cookies tragen eine Sitzungs-Generation (`g`) und eine Zufalls-Kennung (`n`). Passwort-Wechsel, 2FA an/aus erhöhen `session_gen` in `auth.json` → alle älteren Cookies ungültig, der Auslöser bekommt sofort ein neues Cookie. `/auth/logout` sperrt das Cookie bis zum Ablauf (`revoked` in `auth.json`, max. 500 Einträge). Funktioniert auch mit festem `SESSION_SECRET`. Alte Cookies ohne `g` gelten bis zur ersten Änderung weiter.
+- **CSP (N2)**: Inline-Skripte → `assets/js/main.js`, `auth-login.js`, `auth-setup.js`, `auth-settings.js`. Inline-Handler → `data-onclick`/`data-onchange`/`data-oninput`, ausgeführt von `assets/js/actions.js` (nur Aufrufe globaler Funktionen mit festen Argumenten, kein `eval`). GitHub-Link-Hover per CSS. CSP: `script-src 'self'`. Der Entrypoint trägt Exporter-URL, Position, Servername und Sprache jetzt in `main.js` ein; nginx gibt `main.js` nur nach Login heraus (sonst wären die Heim-Koordinaten über `/assets/` öffentlich).
+- **Unban-Fehler (N3)**: Browser bekommt nur „Unban fehlgeschlagen — Details im Container-Log“, die LAPI-Details stehen im Log.
+- **Beispiel-IPs (N4)**: `192.168.1.x` in README, Unraid-README, Compose und Vorlage durch Platzhalter ersetzt.
+- **Schriften (N5)**: Share Tech Mono (SIL OFL 1.1) unter `assets/fonts/` samt Lizenz; Google aus CSP entfernt.
+- **JSON-Endpunkte (N6)**: `/unban`, `/auth/password`, `/auth/2fa/*` verlangen `Content-Type: application/json`, sonst 415 — fremde Seiten können das ohne CORS-Preflight nicht senden. README warnt deutlicher vor `AUTH_ENABLED=false`.
+- **Metriken (N7)**: `sanitize_label` entfernt auch `\r` und gilt für alle Labels (Land, Szenario, Servername); Label `instance` (DNS-Abfrage pro Zeile, interne Container-IP) entfällt — die Oberfläche nutzt es nicht.
+- **Lieferkette (N8)**: GitHub Actions auf Commit-Hashes gepinnt (gleiche Major-Versionen), Dependabot für Actions (monatlich).
+- **Getestet** auf der Test-Box mit Wegwerf-Container: Abmelden sperrt nur das eigene Cookie, Passwort-Wechsel meldet andere Geräte ab und liefert neues Cookie; `/unban` und `/auth/password` ohne JSON → 415; Unban-Fehler ohne LAPI-Adresse; Metriken ohne `instance`, `"`/`` bereinigt; `main.js` ohne Login → 401; im Browser keine CSP-Fehler, Theme/Profil/Sprache/Palette/Sortierung/Filter-Chips/Einstellungen/Herkünfte/2FA-QR funktionieren. Einrichtungsseite nicht im Browser angesehen.
+
+---
+
 ## v3.2.0 — 06.12.2026
 
 ### 🔒 Härtung nach Sicherheitsprüfung (M1–M3)

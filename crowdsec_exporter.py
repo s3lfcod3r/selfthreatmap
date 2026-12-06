@@ -2,7 +2,7 @@
 # CrowdSec → Prometheus Exporter
 # Liest direkt aus der CrowdSec SQLite-DB + MaxMind GeoLite2-City.mmdb
 # Keine externen pip-Pakete nötig – nur Python3 stdlib + mmdb pure-python reader
-# Version: 3.2.0 | 2026-12-06
+# Version: 3.2.1 | 2026-12-06
 # Port: 9456
 
 import os
@@ -25,7 +25,7 @@ CROWDSEC_LAPI_MACHINE_ID = os.environ.get("CROWDSEC_LAPI_MACHINE_ID", "").strip(
 CROWDSEC_LAPI_PASSWORD   = os.environ.get("CROWDSEC_LAPI_PASSWORD", "")
 LAPI_TOKEN_TTL = 1800  # JWT gilt bei CrowdSec 1h — nach 30 min neu anmelden
 # CrowdSec 1.8 lehnt Maschinen-Logins ohne User-Agent der Form "name/version" ab
-LAPI_USER_AGENT = "selfthreatmap/3.2.0"
+LAPI_USER_AGENT = "selfthreatmap/3.2.1"
 # Unban-Autorisierung läuft über die Login-Session (siehe auth.py),
 # nicht über ein statisches API-Token.
 
@@ -116,6 +116,8 @@ def validate_ip(ip):
     except ValueError:
         return False
 
+UNBAN_FAIL_MSG = "Unban fehlgeschlagen — Details im Container-Log"
+
 def run_unban(ip):
     """IP aus CrowdSec-Bans entfernen via LAPI"""
     global _cache_time
@@ -139,10 +141,10 @@ def run_unban(ip):
         return True, f"IP {ip} erfolgreich entsperrt"
     except LapiError as e:
         log(f"❌ Unban fehlgeschlagen: {ip} — {e}")
-        return False, str(e)
+        return False, UNBAN_FAIL_MSG
     except Exception as e:
         log(f"❌ Unban Fehler: {e}")
-        return False, str(e)
+        return False, UNBAN_FAIL_MSG
 
 import sqlite3
 import struct
@@ -754,7 +756,8 @@ def nearest_city(lat, lon):
 def sanitize_label(val):
     if val is None:
         return ""
-    return str(val).replace('"', "'").replace('\\', '/').replace('\n', ' ')
+    return (str(val).replace('"', "'").replace('\\', '/')
+            .replace('\r', ' ').replace('\n', ' '))
 
 def clean_scenario(scenario):
     if "/" in scenario:
@@ -871,7 +874,6 @@ def load_metrics():
 
             # cs_lapi_realtime Metrik schreiben
             labels = {
-                "instance":        sanitize_label(socket.gethostbyname(socket.gethostname())),
                 "country":         sanitize_label(country),
                 "city":            sanitize_label(city),
                 "asname":          sanitize_label(as_name),
@@ -898,13 +900,13 @@ def load_metrics():
         lines.append("# TYPE cs_attacks_by_country gauge")
         for cc, count in sorted(country_counts.items(), key=lambda x: -x[1]):
             lat, lon = geo_fallback(cc)
-            lines.append(f'cs_attacks_by_country{{country="{cc}",latitude="{lat}",longitude="{lon}"}} {count}')
+            lines.append(f'cs_attacks_by_country{{country="{sanitize_label(cc)}",latitude="{lat}",longitude="{lon}"}} {count}')
 
         # Aggregiert pro Szenario
         lines.append("# HELP cs_attacks_by_scenario Total attacks per scenario")
         lines.append("# TYPE cs_attacks_by_scenario gauge")
         for sc, count in sorted(scenario_counts.items(), key=lambda x: -x[1]):
-            lines.append(f'cs_attacks_by_scenario{{scenario="{sc}"}} {count}')
+            lines.append(f'cs_attacks_by_scenario{{scenario="{sanitize_label(sc)}"}} {count}')
 
         # Flow-Metriken (Angriffspfeile zum Server)
         lines.append("# HELP cs_attack_flow Attack flows from attacker to server")
@@ -920,7 +922,7 @@ def load_metrics():
                 f'city="{sanitize_label(fd.get("city",""))}",'
                 f'scenario="{sanitize_label(fd["scenario"])}",'
                 f'ip="{sanitize_label(fd["ip"])}",'
-                f'server="{SERVER_NAME}"'
+                f'server="{sanitize_label(SERVER_NAME)}"'
                 f'}} {fd["count"]}'
             )
 
@@ -1030,6 +1032,10 @@ class MetricsHandler(BaseHTTPRequestHandler):
         if user is None:
             self._json_response(401, {"ok": False, "message": "Nicht angemeldet"})
         return user
+
+    def _is_json(self):
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        return ctype == "application/json"
 
     def _read_json(self):
         length = int(self.headers.get("Content-Length", 0) or 0)
@@ -1144,15 +1150,24 @@ class MetricsHandler(BaseHTTPRequestHandler):
             self._handle_setup_post(); return
         if self.path == "/auth/login":
             self._handle_login_post(); return
+        # Ab hier nur JSON: ein fremdes Formular/<img> kann diesen Content-Type nicht
+        # ohne CORS-Preflight senden → kein CSRF, auch wenn AUTH_ENABLED=false.
+        if not self._is_json():
+            self._json_response(415, {"ok": False, "success": False,
+                                      "message": "Content-Type application/json erforderlich"})
+            return
         if self.path == "/unban":
             self._handle_unban(); return
 
         # Konto-Verwaltung: JSON-POST, erfordert gültige Session
         if self.path == "/auth/password":
-            if self._require_user() is None: return
+            user = self._require_user()
+            if user is None: return
             d = self._read_json()
             ok, code = auth.change_password(d.get("current", ""), d.get("new", ""))
-            self._json_response(200 if ok else 400, {"ok": ok, "code": code}); return
+            if ok: log("🔑 Passwort geändert — andere Sitzungen abgemeldet")
+            self._json_response(200 if ok else 400, {"ok": ok, "code": code},
+                                cookie_token=auth.make_session(user) if ok else None); return
         if self.path == "/auth/2fa/init":
             user = self._require_user()
             if user is None: return
@@ -1160,25 +1175,31 @@ class MetricsHandler(BaseHTTPRequestHandler):
             self._json_response(200, {"ok": True, "secret": secret,
                                       "otpauth_url": auth.otpauth_url(secret, user)}); return
         if self.path == "/auth/2fa/enable":
-            if self._require_user() is None: return
+            user = self._require_user()
+            if user is None: return
             d = self._read_json()
             ok, code = auth.enable_totp((d.get("secret") or "").strip(), (d.get("code") or "").strip())
             if ok: log("🔐 2FA aktiviert")
-            self._json_response(200 if ok else 400, {"ok": ok, "code": code}); return
+            self._json_response(200 if ok else 400, {"ok": ok, "code": code},
+                                cookie_token=auth.make_session(user) if ok else None); return
         if self.path == "/auth/2fa/disable":
-            if self._require_user() is None: return
+            user = self._require_user()
+            if user is None: return
             d = self._read_json()
             ok, code = auth.disable_totp(d.get("password", ""))
             if ok: log("🔓 2FA deaktiviert")
-            self._json_response(200 if ok else 400, {"ok": ok, "code": code}); return
+            self._json_response(200 if ok else 400, {"ok": ok, "code": code},
+                                cookie_token=auth.make_session(user) if ok else None); return
 
         self._json_response(404, {"error": "Not found"})
 
-    def _json_response(self, code, data, cors=False):
+    def _json_response(self, code, data, cors=False, cookie_token=None):
         # Same-Origin durch nginx-Proxy — kein Wildcard-CORS mehr (war: ACAO *).
         import json as _json
         body = _json.dumps(data).encode()
         self.send_response(code)
+        if cookie_token is not None:
+            self._set_session_cookie(cookie_token)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -1221,6 +1242,12 @@ class MetricsHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if path == "/auth/logout":
+            token = auth.parse_cookies(self.headers.get("Cookie", "")).get(auth.SESSION_COOKIE)
+            if token:
+                try:
+                    auth.revoke_session(token)
+                except Exception as e:
+                    log(f"⚠️  Abmelden: Sitzung nicht gesperrt: {e}")
             self.send_response(303)
             self.send_header("Location", "/auth/login")
             self.send_header("Set-Cookie",

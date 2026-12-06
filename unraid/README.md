@@ -43,5 +43,5 @@ Das Template liegt in [s3lfcod3r/unraid-templates](https://github.com/s3lfcod3r/
 Ab 3.1.0 läuft das Unban über die CrowdSec Local API statt über den Docker-Socket:
 
 1. Im CrowdSec-Container eine Maschine anlegen: `cscli machines add selfthreatmap --password 'LANGES-PASSWORT' -f /dev/null`
-2. Im Template `CROWDSEC_LAPI_URL` (z. B. `http://192.168.1.7:8080`), `CROWDSEC_LAPI_MACHINE_ID` und `CROWDSEC_LAPI_PASSWORD` setzen.
+2. Im Template `CROWDSEC_LAPI_URL` (z. B. `http://<CROWDSEC-IP>:8080`), `CROWDSEC_LAPI_MACHINE_ID` und `CROWDSEC_LAPI_PASSWORD` setzen.
 3. Die alte Pfad-Zuordnung `/var/run/docker.sock` und `--group-add 999` (Extra Parameters) entfernen.

@@ -303,6 +303,7 @@ def change_password(current, new):
         if len(new or "") < PASSWORD_MINLEN:
             raise _Abort((False, "password_short"))
         store["password_hash"] = hash_password(new)
+        _bump_session_gen(store)
         return True, "ok"
 
     return _update(_fn)
@@ -315,6 +316,7 @@ def enable_totp(secret, code):
             raise _Abort((False, "totp_mismatch"))
         store["totp_secret"] = secret
         store["totp_enabled"] = True
+        _bump_session_gen(store)
         return True, "ok"
 
     return _update(_fn)
@@ -326,6 +328,7 @@ def disable_totp(password):
             raise _Abort((False, "password_wrong"))
         store["totp_secret"] = None
         store["totp_enabled"] = False
+        _bump_session_gen(store)
         return True, "ok"
 
     return _update(_fn)
@@ -340,9 +343,48 @@ def _b64u_dec(s):
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
+# Sitzungs-Generation: steigt bei Passwort-/2FA-Änderung → alle älteren Cookies
+# werden ungültig (funktioniert auch mit festem SESSION_SECRET).
+# Abgemeldete Cookies landen bis zu ihrem Ablauf in einer Sperrliste.
+_REVOKED_MAX = 500
+
+
+def _bump_session_gen(store):
+    store["session_gen"] = int(store.get("session_gen", 0) or 0) + 1
+    store["revoked"] = {}
+
+
+def _token_sig(token):
+    return token.rsplit(".", 1)[-1]
+
+
+def revoke_session(token):
+    """Ein Cookie bis zu seinem Ablauf sperren (Abmelden)."""
+    if not token or verify_session(token) is None:
+        return False
+    try:
+        exp = int(json.loads(_b64u_dec(token.split(".", 1)[0])).get("exp", 0))
+    except Exception:
+        return False
+
+    def _fn(store):
+        now = int(time.time())
+        revoked = {k: v for k, v in (store.get("revoked") or {}).items()
+                   if isinstance(v, int) and v > now}
+        revoked[_token_sig(token)] = exp
+        if len(revoked) > _REVOKED_MAX:
+            revoked = dict(sorted(revoked.items(), key=lambda kv: kv[1])[-_REVOKED_MAX:])
+        store["revoked"] = revoked
+        return True
+
+    return _update(_fn)
+
+
 def make_session(username):
     key = session_key()
-    payload = {"u": username, "exp": int(time.time()) + SESSION_TTL}
+    gen = int(_load().get("session_gen", 0) or 0)
+    payload = {"u": username, "exp": int(time.time()) + SESSION_TTL, "g": gen,
+               "n": secrets.token_hex(8)}
     body = _b64u(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     sig = _b64u(hmac.new(key, body.encode("ascii"), hashlib.sha256).digest())
     return f"{body}.{sig}"
@@ -357,6 +399,11 @@ def verify_session(token):
             return None
         payload = json.loads(_b64u_dec(body))
         if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        store = _load()
+        if int(payload.get("g", 0)) != int(store.get("session_gen", 0) or 0):
+            return None
+        if sig in (store.get("revoked") or {}):
             return None
         return payload.get("u")
     except Exception as exc:

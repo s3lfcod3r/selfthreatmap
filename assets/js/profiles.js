@@ -202,7 +202,7 @@ function buildProfileDropdown(){
   let html='', lastG='';
   PROFILES.forEach(p=>{
     if(p.g!==lastG){ html += `<div class="profile-group">${p.g}</div>`; lastG=p.g; }
-    html += `<div class="profile-item" data-id="${p.id}" onclick="applyProfile('${p.id}')"><div class="profile-name">${p.n}</div><div class="profile-desc">${p.d}</div></div>`;
+    html += `<div class="profile-item" data-id="${p.id}" data-onclick="applyProfile('${p.id}')"><div class="profile-name">${p.n}</div><div class="profile-desc">${p.d}</div></div>`;
   });
   panel.innerHTML = html;
 }
