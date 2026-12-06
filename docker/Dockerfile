@@ -8,10 +8,13 @@ LABEL org.opencontainers.image.description="Echtzeit-Angriffskarte fuer CrowdSec
 LABEL org.opencontainers.image.source="https://github.com/s3lfcod3r/selfthreatmap"
 LABEL org.opencontainers.image.licenses="LicenseRef-Proprietary"
 LABEL org.opencontainers.image.authors="s3lfcod3r"
-LABEL org.opencontainers.image.version="3.1.0"
+LABEL org.opencontainers.image.version="3.2.0"
 
 # nginx (inkl. auth_request-Modul) fuer Dashboard — Unban laeuft ueber die CrowdSec-LAPI (kein docker-cli)
-RUN apk add --no-cache nginx curl
+RUN apk add --no-cache nginx curl su-exec
+
+# Eigener Benutzer fuer den Exporter (laeuft ohne root; uid 99 / gid 100 = Unraid nobody:users)
+RUN adduser -S -D -H -u 99 -G users -s /sbin/nologin stm
 
 # App-Verzeichnisse
 RUN mkdir -p /app /config /crowdsec/data /crowdsec/postoverflows /var/www/html /run/nginx

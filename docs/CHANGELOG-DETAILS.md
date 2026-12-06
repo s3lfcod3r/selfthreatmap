@@ -4,6 +4,18 @@ Ausführliche Release-Notes (Deutsch). Kurzfassung zweisprachig: [CHANGELOG.md](
 
 ---
 
+## v3.2.0 — 06.12.2026
+
+### 🔒 Härtung nach Sicherheitsprüfung (M1–M3)
+- **Einrichtungs-Code (M2)**: `auth.py` erzeugt beim Start einen Code (`XXXX-XXXX-XXXX-XXXX`, 64 Bit), der Exporter schreibt ihn ins Log, solange kein Konto existiert. `POST /auth/setup` verlangt das Feld `setup_code` (Groß-/Kleinschreibung und Striche egal, zeitkonstanter Vergleich). Falsche Codes zählen zur Login-Sperre (5 Versuche → 15 min). `SETUP_CODE` gibt den Code optional fest vor. Neues Feld auf der Setup-Seite, Texte in allen 12 Sprachen. Nach einem Neustart des Exporters gilt der neu geloggte Code.
+- **Echte Client-IP (M1)**: nginx setzt `X-Real-IP` und `X-Forwarded-For` auf `$remote_addr` (überschreiben statt anhängen); der Exporter liest nur noch `X-Real-IP`. Optional `TRUSTED_PROXIES` → der Entrypoint schreibt `set_real_ip_from`-Zeilen nach `/etc/nginx/real_ip.conf` (`real_ip_recursive on`). Ungültige Einträge werden ignoriert. Die Sperrliste im Speicher ist auf 10.000 Einträge begrenzt.
+- **Ohne root (M3)**: Benutzer `stm` (uid 99, Gruppe `users`) im Image, Start per `su-exec`. Der Entrypoint gibt `stm` die Gruppe der CrowdSec-DB, setzt den Besitzer von `CONFIG_DIR` und prüft per Test-Abfrage, ob die DB lesbar ist — sonst Rückfall auf root mit Warnung. Bei `WHITELIST_ENABLED=true` wird nur die Whitelist-Datei an `stm` übergeben. `WHITELIST_ENABLED` ist jetzt standardmäßig `false`, das postoverflows-Volume im Compose-Beispiel auskommentiert.
+- **Absturz-Wächter**: prüft `/proc/<pid>` statt `kill -0` (ohne `CAP_KILL` darf root dem Benutzer `stm` kein Signal schicken → sonst falscher „Absturz“ und doppelte Exporter).
+- **Compose/Unraid-Vorlage**: `no-new-privileges`, `cap_drop: ALL` + `CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID`; neue Variable `TRUSTED_PROXIES`.
+- **Getestet** auf der Test-Box mit Wegwerf-Container und Test-Datenbank (`0640 root:root`): Setup ohne/mit falschem/richtigem Code, Sperre trotz wechselnder gefälschter `X-Forwarded-For`, Proxy-Modus mit `TRUSTED_PROXIES`, Whitelist-Datei schreibbar, Neustart nach Exporter-Absturz, Rückfall auf root bei DB `0600`. Oberfläche nicht im Browser angesehen.
+
+---
+
 ## v3.1.0 — 27.10.2026
 
 ### 🔒 CrowdSec Local API statt Docker-Socket

@@ -5,7 +5,7 @@
 **Live attack map straight from your local CrowdSec database.**<br>
 *Live-Angriffskarte direkt aus deiner lokalen CrowdSec-Datenbank.*
 
-![Version](https://img.shields.io/badge/version-3.1.0-33A78C)
+![Version](https://img.shields.io/badge/version-3.2.0-33A78C)
 [![License](https://img.shields.io/badge/license-All%20rights%20reserved-8A9CAA)](LICENSE)
 ![Backend](https://img.shields.io/badge/backend-Python%203.12-1F7763)
 ![Web](https://img.shields.io/badge/web-D3.js-43D3AD)
@@ -103,7 +103,6 @@ docker run -d \
   -p 8080:8080 \
   -v /path/to/selfthreatmap/config:/config \
   -v /path/to/crowdsec/data:/crowdsec/data:ro \
-  -v /path/to/crowdsec/postoverflows:/crowdsec/postoverflows \
   -e SERVER_LAT=52.5200 \
   -e SERVER_LON=13.4050 \
   -e SERVER_NAME=Berlin \
@@ -114,7 +113,7 @@ docker run -d \
   ghcr.io/s3lfcod3r/selfthreatmap:latest
 ```
 
-Open `http://<host>:8080` → create your admin **user + password**. Two-factor (TOTP) is optional — enable it afterwards under **Settings** by scanning the QR code (Google Authenticator / SelfAuthenticator). Compose file: [`docker/docker-compose.yml`](docker/docker-compose.yml).
+Open `http://<host>:8080` → enter the **setup code** from the container log (`docker logs selfthreatmap`) and create your admin **user + password**. Two-factor (TOTP) is optional — enable it afterwards under **Settings** by scanning the QR code (Google Authenticator / SelfAuthenticator). Compose file: [`docker/docker-compose.yml`](docker/docker-compose.yml).
 
 > **🔑 Unban via CrowdSec LAPI (no Docker socket):** create a dedicated machine inside the CrowdSec container and pass its credentials:
 > `docker exec crowdsec cscli machines add selfthreatmap --password 'long-password' -f /dev/null`
@@ -150,11 +149,13 @@ Environment variables (no common prefix).
 | `CROWDSEC_DB_PATH` | – | `/crowdsec/data/crowdsec.db` | CrowdSec SQLite database |
 | `CROWDSEC_MMDB_PATH` | – | `/crowdsec/data/GeoLite2-City.mmdb` | GeoIP database (city names) |
 | `CACHE_TTL` / `DAYS_BACK` | – | `60` / `365` | Metric cache (s) and history window (days) |
-| `WHITELIST_ENABLED` | – | `true` | Dynamic self-IP whitelist |
+| `WHITELIST_ENABLED` | – | `false` | Dynamic self-IP whitelist — needs the postoverflows volume (`/crowdsec/postoverflows`, read-write) |
 | `WHITELIST_FILE` | – | `/crowdsec/postoverflows/s01-whitelist/my-whitelist.yaml` | Whitelist file |
 | `WHITELIST_INTERVAL` | – | `900` | Whitelist check interval (s); each run also lifts a ban on your own IP via the LAPI. A changed whitelist file takes effect at the next CrowdSec restart |
 | `AUTH_ENABLED` | – | `true` | Login (+ optional 2FA) for the whole dashboard |
 | `COOKIE_SECURE` | – | `false` | `true` when served over HTTPS only |
+| `TRUSTED_PROXIES` | – | – | IPs/networks of your reverse proxy (comma-separated); only these may pass the visitor IP via `X-Forwarded-For` |
+| `SETUP_CODE` | – | *(random, logged)* | Fixed setup code for the first account instead of a random one |
 | `CONFIG_DIR` | – | `/config` | Where account + 2FA data is stored |
 | `SESSION_TTL` | – | `86400` | Session lifetime (s) |
 | `LOGIN_MAX_FAILS` / `LOGIN_LOCKOUT_SECONDS` | – | `5` / `900` | Lockout after failed logins |
@@ -169,6 +170,9 @@ Environment variables (no common prefix).
 - Exporter listens **only on `127.0.0.1`**; no CORS `*`; **CSP**, `Permissions-Policy`, `X-Frame-Options: DENY`
 - All backend fields are **escaped** in feed, tooltips and panels (XSS fixed); generic error messages instead of stack traces
 - No external CDN — everything bundled locally
+- **Setup code** — the first account can only be created with the one-time code from the container log, so nobody else can claim a fresh instance
+- Lockout uses the **real client IP** — a spoofed `X-Forwarded-For` is ignored unless it comes from a proxy listed in `TRUSTED_PROXIES`
+- Exporter runs as an **unprivileged user** (`stm`); the dynamic whitelist (write access to CrowdSec config) is **off by default**
 - **No Docker socket**: unban talks to the CrowdSec **Local API** with a dedicated machine account — the container has no access to the Docker host
 - **Deliberate trade-off** (documented): that machine account can delete CrowdSec decisions — treat port **8080 like an admin UI**, keep it on LAN/VPN, put it behind HTTPS (`COOKIE_SECURE=true`) if reachable from outside
 
@@ -293,7 +297,6 @@ docker run -d \
   -p 8080:8080 \
   -v /pfad/zu/selfthreatmap/config:/config \
   -v /pfad/zu/crowdsec/data:/crowdsec/data:ro \
-  -v /pfad/zu/crowdsec/postoverflows:/crowdsec/postoverflows \
   -e SERVER_LAT=52.5200 \
   -e SERVER_LON=13.4050 \
   -e SERVER_NAME=Berlin \
@@ -304,7 +307,7 @@ docker run -d \
   ghcr.io/s3lfcod3r/selfthreatmap:latest
 ```
 
-`http://<host>:8080` öffnen → Admin-**Benutzer + Passwort** anlegen. Zwei-Faktor (TOTP) ist optional — danach unter **Einstellungen** per QR-Code aktivieren (Google Authenticator / SelfAuthenticator). Compose-Datei: [`docker/docker-compose.yml`](docker/docker-compose.yml).
+`http://<host>:8080` öffnen → **Einrichtungs-Code** aus dem Container-Log (`docker logs selfthreatmap`) eingeben und Admin-**Benutzer + Passwort** anlegen. Zwei-Faktor (TOTP) ist optional — danach unter **Einstellungen** per QR-Code aktivieren (Google Authenticator / SelfAuthenticator). Compose-Datei: [`docker/docker-compose.yml`](docker/docker-compose.yml).
 
 > **🔑 Unban über die CrowdSec-LAPI (kein Docker-Socket):** im CrowdSec-Container eine eigene Maschine anlegen und deren Zugangsdaten übergeben:
 > `docker exec crowdsec cscli machines add selfthreatmap --password 'langes-passwort' -f /dev/null`
@@ -340,11 +343,13 @@ Umgebungsvariablen (ohne gemeinsames Präfix).
 | `CROWDSEC_DB_PATH` | – | `/crowdsec/data/crowdsec.db` | CrowdSec-SQLite-Datenbank |
 | `CROWDSEC_MMDB_PATH` | – | `/crowdsec/data/GeoLite2-City.mmdb` | GeoIP-Datenbank (Stadtnamen) |
 | `CACHE_TTL` / `DAYS_BACK` | – | `60` / `365` | Metrik-Cache (s) und Zeitraum (Tage) |
-| `WHITELIST_ENABLED` | – | `true` | Dynamische Whitelist der eigenen IP |
+| `WHITELIST_ENABLED` | – | `false` | Dynamische Whitelist der eigenen IP — braucht das postoverflows-Volume (`/crowdsec/postoverflows`, beschreibbar) |
 | `WHITELIST_FILE` | – | `/crowdsec/postoverflows/s01-whitelist/my-whitelist.yaml` | Whitelist-Datei |
 | `WHITELIST_INTERVAL` | – | `900` | Prüfintervall der Whitelist (s); jeder Lauf hebt zusätzlich einen Ban auf die eigene IP per LAPI auf. Eine geänderte Whitelist-Datei greift beim nächsten CrowdSec-Neustart |
 | `AUTH_ENABLED` | – | `true` | Login (+ optionale 2FA) für das ganze Dashboard |
 | `COOKIE_SECURE` | – | `false` | `true`, wenn nur über HTTPS erreichbar |
+| `TRUSTED_PROXIES` | – | – | IPs/Netze eures Reverse-Proxys (kommagetrennt); nur diese dürfen die Besucher-IP per `X-Forwarded-For` weitergeben |
+| `SETUP_CODE` | – | *(zufällig, im Log)* | Fester Einrichtungs-Code für das erste Konto statt eines zufälligen |
 | `CONFIG_DIR` | – | `/config` | Speicherort für Konto + 2FA |
 | `SESSION_TTL` | – | `86400` | Gültigkeit der Sitzung (s) |
 | `LOGIN_MAX_FAILS` / `LOGIN_LOCKOUT_SECONDS` | – | `5` / `900` | Sperre nach Fehl-Logins |
@@ -359,6 +364,9 @@ Umgebungsvariablen (ohne gemeinsames Präfix).
 - Exporter lauscht **nur auf `127.0.0.1`**; kein CORS `*`; **CSP**, `Permissions-Policy`, `X-Frame-Options: DENY`
 - Alle Backend-Felder werden in Feed, Tooltips und Panels **escaped** (XSS behoben); allgemeine Fehlermeldungen statt Stacktraces
 - Kein externes CDN — alles lokal mitgeliefert
+- **Einrichtungs-Code** — das erste Konto lässt sich nur mit dem Einmal-Code aus dem Container-Log anlegen, Fremde können eine frische Instanz nicht übernehmen
+- Die Login-Sperre nutzt die **echte Besucher-IP** — ein gefälschter `X-Forwarded-For` zählt nur, wenn er von einem Proxy aus `TRUSTED_PROXIES` kommt
+- Der Exporter läuft als **Benutzer ohne Sonderrechte** (`stm`); die dynamische Whitelist (Schreibzugriff auf CrowdSec-Konfiguration) ist **standardmäßig aus**
 - **Kein Docker-Socket**: Unban spricht mit eigenem Maschinen-Konto die CrowdSec **Local API** an — der Container hat keinen Zugriff auf den Docker-Host
 - **Bewusster Kompromiss** (dokumentiert): Dieses Maschinen-Konto kann CrowdSec-Entscheidungen löschen — behandle Port **8080 wie eine Admin-Oberfläche**, nur im LAN/VPN nutzen, bei Erreichbarkeit von außen hinter HTTPS legen (`COOKIE_SECURE=true`)
 

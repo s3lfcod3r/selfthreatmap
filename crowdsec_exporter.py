@@ -2,7 +2,7 @@
 # CrowdSec → Prometheus Exporter
 # Liest direkt aus der CrowdSec SQLite-DB + MaxMind GeoLite2-City.mmdb
 # Keine externen pip-Pakete nötig – nur Python3 stdlib + mmdb pure-python reader
-# Version: 3.1.0 | 2026-10-27
+# Version: 3.2.0 | 2026-12-06
 # Port: 9456
 
 import os
@@ -25,7 +25,7 @@ CROWDSEC_LAPI_MACHINE_ID = os.environ.get("CROWDSEC_LAPI_MACHINE_ID", "").strip(
 CROWDSEC_LAPI_PASSWORD   = os.environ.get("CROWDSEC_LAPI_PASSWORD", "")
 LAPI_TOKEN_TTL = 1800  # JWT gilt bei CrowdSec 1h — nach 30 min neu anmelden
 # CrowdSec 1.8 lehnt Maschinen-Logins ohne User-Agent der Form "name/version" ab
-LAPI_USER_AGENT = "selfthreatmap/3.1.0"
+LAPI_USER_AGENT = "selfthreatmap/3.2.0"
 # Unban-Autorisierung läuft über die Login-Session (siehe auth.py),
 # nicht über ein statisches API-Token.
 
@@ -181,7 +181,7 @@ CACHE_TTL    = int(os.environ.get("CACHE_TTL",       "60"))
 DAYS_BACK    = int(os.environ.get("DAYS_BACK",       "365"))
 
 # Dynamic Whitelist
-WHITELIST_ENABLED   = os.environ.get("WHITELIST_ENABLED",  "true").lower() == "true"
+WHITELIST_ENABLED   = os.environ.get("WHITELIST_ENABLED",  "false").lower() == "true"
 WHITELIST_FILE      = os.environ.get("WHITELIST_FILE",     "/crowdsec/postoverflows/s01-whitelist/my-whitelist.yaml")
 WHITELIST_INTERVAL  = int(os.environ.get("WHITELIST_INTERVAL", "900"))
 
@@ -1009,10 +1009,12 @@ def get_metrics():
 # ---------------------------------------------------------------------------
 class MetricsHandler(BaseHTTPRequestHandler):
     def _client_ip(self):
-        # Hinter nginx steht die echte IP im X-Forwarded-For (erster Eintrag)
-        xff = self.headers.get("X-Forwarded-For", "")
-        if xff:
-            return xff.split(",")[0].strip()
+        # nginx setzt X-Real-IP selbst ($remote_addr, ggf. per real_ip-Modul
+        # von einem vertrauten Reverse-Proxy übernommen). Vom Client gesendete
+        # Werte werden dort überschrieben — daher nicht fälschbar.
+        real = self.headers.get("X-Real-IP", "").strip()
+        if real and validate_ip(real):
+            return real
         return self.client_address[0] if self.client_address else "?"
 
     def _request_user(self):
@@ -1069,18 +1071,28 @@ class MetricsHandler(BaseHTTPRequestHandler):
         if auth.is_setup_done():
             self._redirect("/auth/login")
             return
+        ip = self._client_ip()
+        if not auth.login_allowed(ip):
+            # Zu viele falsche Einrichtungs-Codes → gleiche Sperre wie beim Login
+            self._redirect("/auth/setup?err=setup_code_wrong")
+            return
         length = int(self.headers.get("Content-Length", 0) or 0)
         form = parse_qs(self.rfile.read(length).decode("utf-8", "replace")) if length else {}
         username = (form.get("username", [""])[0]).strip()
         password = form.get("password", [""])[0]
         password2 = form.get("password2", [""])[0]
+        setup_code = form.get("setup_code", [""])[0]
         if password != password2:
             self._redirect("/auth/setup?err=pw_mismatch")
             return
-        ok, code = auth.create_account(username, password)
+        ok, code = auth.create_account(username, password, setup_code)
         if not ok:
+            if code == "setup_code_wrong":
+                auth.record_login_failure(ip)
+                log(f"⛔ Falscher Einrichtungs-Code von {ip}")
             self._redirect("/auth/setup?err=" + code)
             return
+        auth.record_login_success(ip)
         log(f"✅ Administrator-Konto angelegt: {username}")
         self._redirect("/settings", cookie_token=auth.make_session(username))
 
@@ -1282,6 +1294,8 @@ if __name__ == "__main__":
             f"{', 2FA aktiv' if auth.totp_enabled() else ''})")
     else:
         log("   Login:  🆕 noch kein Konto — Ersteinrichtung im Browser beim ersten Aufruf")
+        log(f"   🔑 Einrichtungs-Code: {auth.setup_code()}")
+        log("      (im Browser bei der Ersteinrichtung eingeben; gilt nur bis das Konto angelegt ist)")
     log(f"   Config: {auth.CRED_FILE}")
     log("=" * 60)
 

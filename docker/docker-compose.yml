@@ -4,6 +4,19 @@ services:
     container_name: selfthreatmap
     restart: unless-stopped
 
+    # Härtung: keine Rechte-Ausweitung, nur die nötigen Fähigkeiten
+    # (Exporter läuft ohnehin als eigener Benutzer 'stm', nicht als root)
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+
     ports:
       - "8080:8080"   # Dashboard → http://EURE-IP:8080
 
@@ -16,9 +29,9 @@ services:
       # Tipp: docker inspect crowdsec | grep -A5 "Mounts" → zeigt euren Datenpfad
       - /EUER-PFAD/data:/crowdsec/data:ro
 
-      # Für dynamische Whitelist: Schreibzugriff auf postoverflows
-      # Nur nötig wenn WHITELIST_ENABLED=true (Standard)
-      - /EUER-PFAD/postoverflows:/crowdsec/postoverflows
+      # Nur für die dynamische Whitelist (WHITELIST_ENABLED=true) nötig —
+      # sonst weglassen: dann kann der Container CrowdSec-Konfiguration nicht ändern.
+      # - /EUER-PFAD/postoverflows:/crowdsec/postoverflows
 
       # Kein Docker-Socket nötig: Unban läuft über die CrowdSec Local API (unten)
 
@@ -37,8 +50,9 @@ services:
       - CACHE_TTL=60                    # Cache-Zeit in Sekunden
       - DAYS_BACK=365                   # Wie viele Tage zurück anzeigen
 
-      # Dynamische Whitelist (verhindert Selbst-Ban bei IP-Wechsel)
-      - WHITELIST_ENABLED=true
+      # Dynamische Whitelist (verhindert Selbst-Ban bei IP-Wechsel).
+      # Standard AUS: braucht Schreibzugriff auf CrowdSec-Konfiguration (postoverflows-Volume oben).
+      - WHITELIST_ENABLED=false
       # Standard-Pfad: /crowdsec/postoverflows/s01-whitelist/my-whitelist.yaml
       # Nur ändern wenn ihr einen anderen Pfad nutzt:
       # - WHITELIST_FILE=/crowdsec/postoverflows/s01-whitelist/my-whitelist.yaml
@@ -65,3 +79,10 @@ services:
       # - COOKIE_SECURE=true
       # Zugang komplett ohne Login (NUR vertrauenswürdiges LAN!):
       # - AUTH_ENABLED=false
+      # Erst-Einrichtung: Der Einrichtungs-Code steht im Container-Log
+      # (docker logs selfthreatmap). Optional fest vorgeben:
+      # - SETUP_CODE=eigener-langer-code
+      # Hinter einem Reverse-Proxy (Nginx Proxy Manager, Zoraxy, Node64 …):
+      # IP/Netz des Proxys eintragen, damit die Login-Sperre die echte
+      # Besucher-IP sieht. Nur diesen Adressen wird X-Forwarded-For geglaubt.
+      # - TRUSTED_PROXIES=192.168.1.20

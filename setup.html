@@ -75,8 +75,13 @@
 
     <div class="msg" id="msg"></div>
 
+    <label for="sc" data-i18n="setup_code">Einrichtungs-Code</label>
+    <input id="sc" name="setup_code" type="text" autocomplete="off" autofocus required
+           maxlength="64" spellcheck="false">
+    <div class="hint" data-i18n="setup_code_hint">Steht im Container-Log (docker logs selfthreatmap). Schützt die Ersteinrichtung vor Fremden.</div>
+
     <label for="u" data-i18n="user">Benutzername</label>
-    <input id="u" name="username" type="text" autocomplete="username" autofocus required
+    <input id="u" name="username" type="text" autocomplete="username" required
            maxlength="32" pattern="[A-Za-z0-9._-]+">
     <div class="hint" data-i18n="setup_hint_user">1–32 Zeichen: Buchstaben, Zahlen, . _ -</div>
 

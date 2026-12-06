@@ -217,6 +217,33 @@ def session_key():
     return key.encode("utf-8")
 
 
+# ── Einrichtungs-Code (schützt die Ersteinrichtung) ─────────
+# Ohne Code könnte jeder, der die Seite vor dem Besitzer erreicht, das
+# Admin-Konto anlegen. Der Code steht nur im Container-Log (oder wird per
+# SETUP_CODE fest vorgegeben) und gilt, solange noch kein Konto existiert.
+def _normalize_code(code):
+    return "".join(ch for ch in str(code or "").upper() if ch.isalnum())
+
+
+def _new_setup_code():
+    raw = secrets.token_hex(8).upper()
+    return "-".join(raw[i:i + 4] for i in range(0, 16, 4))
+
+
+_SETUP_CODE = os.environ.get("SETUP_CODE", "").strip() or _new_setup_code()
+
+
+def setup_code():
+    """Der aktuell gültige Einrichtungs-Code (zum Ausgeben im Log)."""
+    return _SETUP_CODE
+
+
+def setup_code_ok(code):
+    expected = _normalize_code(_SETUP_CODE)
+    given = _normalize_code(code)
+    return bool(given) and hmac.compare_digest(given.encode(), expected.encode())
+
+
 # ── Konto-Verwaltung ────────────────────────────────────────
 USERNAME_MAXLEN = 32
 PASSWORD_MINLEN = 8
@@ -231,11 +258,13 @@ def validate_username(name):
     return name
 
 
-def create_account(username, password):
+def create_account(username, password, code):
     """Legt das erste Konto an. Gibt (ok, code) zurück — code = i18n-Schlüssel."""
     with _store_lock:
         if is_setup_done():
             return False, "account_exists"
+        if not setup_code_ok(code):
+            return False, "setup_code_wrong"
         uname = validate_username(username)
         if not uname:
             return False, "username_invalid"
@@ -361,8 +390,16 @@ def login_retry_after(ip):
         return 0
 
 
+_LOGIN_STATE_MAX = 10000
+
+
 def record_login_failure(ip):
     with _login_lock:
+        if len(_login_state) >= _LOGIN_STATE_MAX and ip not in _login_state:
+            # Speicher begrenzen: abgelaufene/ungesperrte Einträge verwerfen
+            now = time.time()
+            for k in [k for k, v in _login_state.items() if v.get("until", 0) <= now]:
+                del _login_state[k]
         st = _login_state.setdefault(ip, {"fails": 0, "until": 0})
         st["fails"] += 1
         if st["fails"] >= _MAX_FAILS:
